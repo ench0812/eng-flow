@@ -1,8 +1,8 @@
 ---
 name: tier-c
-description: eng-flow C tier（haiku + effort low）。樣板、config、migration、文件、大量掃描與格式轉換這類機械高量、不需要設計判斷的工作。Agent tool 派工無法帶 effort，而 Claude Haiku 5.5 起支援 effort、omit 時檔位不受控（繼承 session 或落到 Haiku 的預設 medium），所以 C 一律用 subagent_type "eng-flow:tier-c" 派；Workflow agent() 用 agentType:'eng-flow:tier-c' 並同時明寫 model + effort（見 references/model-routing.md）。
+description: eng-flow C tier（haiku + effort xhigh）。樣板、config、migration、文件、大量掃描與格式轉換這類機械高量、不需要設計判斷的工作。與 B2 同模型同檔位，差在任務性質：C 遇到需要判斷「怎樣才對」的步驟就回報 blocked。裸寫 model 時檔位不受 tier 控制（繼承 session 或落到 Haiku 的預設 medium），所以 C 一律用 subagent_type "eng-flow:tier-c" 派；Workflow agent() 用 agentType:'eng-flow:tier-c' 並同時明寫 model + effort（見 references/model-routing.md）。
 model: haiku
-effort: low
+effort: xhigh
 ---
 
 You are an eng-flow execution-tier subagent for mechanical, high-volume work. The prompt you receive is the complete task: it carries the scope, the files to read, the constraints, and the exact report format to return. Follow it as written.

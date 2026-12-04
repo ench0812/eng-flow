@@ -10,12 +10,19 @@
 #        狀態由呼叫端維護在文件尾端「## Cross-Check Log」小節。
 #   兩者皆唯讀,腳本不改 repo 內任何檔(狀態與遙測只寫 $CODEX_REVIEW_STATE / $CODEX_REVIEW_LOG)。
 #
-# 收斂機制(2026-08-04 起取代舊版的諮詢次數上限,所有模式皆無次數上限):
+# 收斂機制:
 #   每次諮詢的 prompt 都要求 codex 在回覆末尾附單獨一行「收斂問句:<最關鍵的一個未決問題>」
 #   (已無足以改變產出的問題則「收斂問句:無」)。是否續輪由呼叫端(Claude)每輪判斷——
 #   問句重複已處置議題、超出文件/變更範圍、或回答後不會改變產出,就收斂停止;續輪必須讓
-#   未決集合變小。細則見 mao-brainstorm / mao-plan / mao-review / mao-execute skill。
-#   doc 模式輪數 >= CONVERGE_WARN_ROUNDS 時本腳本印警示(不阻斷、照常諮詢),提醒強制收斂。
+#   未決集合變小。
+#   【2026-12-04 擁有者裁定: Codex 有週用量上限,不可過量使用】同一條複查線預設上限
+#   diff 模式 2 輪(MAX_ROUNDS_DIFF)、doc 模式 3 輪(MAX_ROUNDS_DOC)。只有 diff 模式可以自行加
+#   【一輪】(合計 3),而且只在前一輪有新的 Required／Critical 且已全部修完時;doc 模式不自行加輪
+#   (3 輪仍有新必修就是全域規則「修審三輪」的停點)。再超過只有使用者能決定。diff 另有一個不佔
+#   輪數的例外: 計數輪次結束後,交付 HEAD 因併 main、CI 修正等又有沒複查過的差異,交付契約要求的
+#   那一次差異補審照做(--base <上次審過的 commit>)。超過上限時本腳本印「超限警示」,
+#   【不硬擋】: 腳本看不到前一輪的 finding 是否修完,硬擋會誤擋合法的那一輪。
+#   細則見 references/model-routing.md 的「Convergence protocol」。
 #
 # Rate limit: 若 codex 回報用量/額度上限,印 RATE_LIMITED 並 exit 0。該次諮詢視為未發生
 #   ——呼叫端不得重試、不為它補記 Cross-Check Log 的「### Round」(doc 模式),直接繼續
@@ -25,16 +32,23 @@
 #   複查深度應與風險相稱。嚴重度是【輸入】——
 #     diff 模式: 第一輪五軸 review 對本次變更判定的最高原始嚴重度
 #     doc  模式: Claude 對該設計/計畫的風險自評(規則見 mao-brainstorm / mao-plan skill)
-#   映射分兩張表(2026-11-18 起;嚴重度用語同 mao-review taxonomy):
+#   現行映射(嚴重度用語同 mao-review taxonomy):
 #   diff 模式(DIFF_* 常數,見下方【2026-11-18 真實 diff 重放(gpt-6.2)】):
 #     critical          -> gpt-6.2-sol   / medium 退路 gpt-6.1-sol   / medium
 #     required          -> gpt-6.2-sol   / medium 退路 gpt-6.1-sol   / medium
 #     optional/nit/fyi  -> gpt-6.2-sol   / low    退路 gpt-6-luna    / high
 #     未傳/未知         -> gpt-6.2-sol   / low    退路 gpt-6-luna    / high
-#   doc 模式 spec(共用常數;6.2 在 doc 上【未測】,維持 2026-10-28 的映射):
-#     critical          -> gpt-6.1-sol   / medium 退路 gpt-6.1-terra / medium
-#     required          -> gpt-6.1-sol   / medium 退路 gpt-6.1-terra / medium
-#     optional/nit/fyi  -> gpt-6-luna    / high   退路 gpt-6.1-terra / low
+#   doc 模式(--kind spec 與 plan,不分嚴重度;DOC_* 常數):
+#     全部              -> gpt-6.2-sol   / medium 退路 gpt-6.1-sol   / medium
+#   doc 模式加 --hard(HARD_* 常數;只在呼叫端判定「真正困難」時帶,判準見
+#   references/model-routing.md 的「When to pass --hard」):
+#     gpt-6-astra / critical=high、required=medium、其餘=low,退路 gpt-6.2-sol / medium
+#
+#   【2026-12-04 擁有者裁定】原話:「codex 的用量超過，幫我檢討使用量不可以過量使用，優先使用
+#   sol medium，astra 保留給真正困難的問題，而不是每次都使用。」→ doc 模式(plan 原本一律 astra、
+#   spec 依嚴重度)全部改為 gpt-6.2-sol/medium,astra 改成 --hard 明確選用;沒有 --hard 時主模型與
+#   退路都不會選到 astra。6.2 在 doc 上仍【未實測】,這是裁定,不是量測結果。
+#   下方各日期段落是歷史紀錄,描述當時的映射,不是現行值。
 #
 #   【2026-11-18 真實 diff 重放(gpt-6.2)】codex-cli 0.169.0,同 8 題(標準答案 15 條),凍結 eng-flow
 #   1.49.2 腳本、只差模型,四組各 1 次、拉丁方輪替、兩位評分者盲評(2 題重疊,無 >0.5 分歧);
@@ -141,8 +155,8 @@
 #      `tokens used <總數>`,沒有 cached/input 拆分,所以無法用來量快取。報表: codex-usage.sh
 #   2. payload 瘦身 — doc 模式只附最後一輪 Cross-Check Log(舊行為整份重送,實測讓 payload
 #      在 12 輪內從 4,929 長到 26,758);diff 模式排除產生物/鎖檔並回報排除了什麼。
-#   3. 輪次 ledger — 每條複查線(repo/模式/目標)記錄輪數,超過警示線印【非阻斷】提醒。
-#      diff 模式警示線比 doc 嚴,因為它的協議是「一輪 review 一次」。
+#   3. 輪次 ledger — 每條複查線(repo/模式/目標)記錄輪數,超過上限印【非阻斷】超限警示。
+#      上限見「收斂機制」;ledger 閒置超過 CODEX_ROUND_RESET 秒歸零,協議上的上限不因此歸零。
 #   4. 去重 — 送出內容與上一輪完全相同就 SKIP,不送。
 #   5. session resume — TTL 內續用同一 session 只送 delta,讓歷史變成 cached input
 #      (實測未快取 input 4,929 → 863)。【預設關閉】: 快取窗口實測只有數十秒,真實 review
@@ -150,8 +164,10 @@
 #      ★ resume 只讓【歷史】變 cached,新訊息永遠全價 ⇒ resume 輪一定要送 delta,不能送全文。
 #
 # 用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>]
-#        bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan>
+#        bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard]
 #        --base 省略時自動偵測(origin/HEAD → main → master);--doc 與 --base 互斥。
+#        --hard 只用於 --doc: 改用 gpt-6-astra(預設是 gpt-6.2-sol/medium)。astra 保留給真正困難的
+#        問題,判準見 references/model-routing.md 的「When to pass --hard」;diff 模式傳它是 exit 2。
 #
 # 前置: 使用此 flow 的環境一律保持 codex client 最新版(2026-10-08 使用者裁定),腳本不做
 #        client 版本判斷、也不為舊版留相容路徑。帳號須已 rollout 該模型;伺服器以「模型不可用」
@@ -174,16 +190,13 @@
 set -uo pipefail
 
 # --- 嚴重度 → 模型/effort 映射(集中一處,要調策略只改這裡) ---
-CRIT_MODEL="gpt-6.1-sol";      CRIT_EFFORT="medium"     # critical(2026-10-27 刻意不改,見檔頭實測)
-REQ_MODEL="gpt-6.1-sol";       REQ_EFFORT="medium"      # required(10-27 改 terra、10-28 真實 diff 重放後改回)
-LOW_MODEL="gpt-6-luna";        LOW_EFFORT="high"        # optional / nit / fyi(10-27 改 terra、10-28 改回)
-FALLBACK_MODEL="gpt-6-luna";   FALLBACK_EFFORT="high"   # --severity 未傳/未知時的保底(對齊 optional)
-# 計畫文件(doc 模式 --kind plan)一律用 astra,不看嚴重度選模型——使用者 2026-09-23 裁定:
-# astra 留給計畫階段,輔助完善計畫的全面性。effort 仍隨嚴重度(見 plan_effort_for)。
-PLAN_MODEL="gpt-6-astra"
-# diff 模式專用(2026-11-18 真實 diff 重放＋使用者裁定,見檔頭)。共用常數(上面的主模型與下方的
-# *_LEGACY_*)只剩 doc/spec 使用:
-# 6.2 在 doc 上沒有測資,不可連帶換掉。diff 模式在下方嚴重度分派前把共用常數換成這組。
+# doc 模式(spec 與 plan): 不分嚴重度一律同一組(2026-12-04 擁有者裁定,見檔頭)。
+DOC_MODEL="gpt-6.2-sol";           DOC_EFFORT="medium"
+DOC_LEGACY_MODEL="gpt-6.1-sol";    DOC_LEGACY_EFFORT="medium"
+# --hard(只限 doc 模式): astra 的唯一入口。不帶旗標時任何路徑(含退路)都不得選到 astra。
+HARD_MODEL="gpt-6-astra"
+HARD_LEGACY_MODEL="gpt-6.2-sol";   HARD_LEGACY_EFFORT="medium"   # astra 被拒時退回預設的 sol
+# diff 模式(2026-11-18 真實 diff 重放＋使用者裁定,見檔頭)。
 DIFF_CRIT_MODEL="gpt-6.2-sol";     DIFF_CRIT_EFFORT="medium"
 DIFF_REQ_MODEL="gpt-6.2-sol";      DIFF_REQ_EFFORT="medium"
 DIFF_LOW_MODEL="gpt-6.2-sol";      DIFF_LOW_EFFORT="low"
@@ -200,6 +213,8 @@ DIFF_FALLBACK_LEGACY_MODEL="gpt-6-luna"; DIFF_FALLBACK_LEGACY_EFFORT="high"
 # 退路只為 rollout/下架而設;選退路的原則是「與主模型不同、且有實測品質」。
 # 退回只發生在【模型不可用】這一類錯誤;額度、網路、codex 崩潰照原路徑走 RATE_LIMITED/FAILED,
 # 絕不被退回機制吞掉(否則「複查沒發生」會被偽裝成「用舊模型複查過了」)。
+# 現行的退路常數在上面的映射表(DOC_LEGACY_*、HARD_LEGACY_*、DIFF_*_LEGACY_*)。
+# --- 以下是歷史(描述 2026-12-04 以前 doc 模式的退路,該組常數已移除) ---
 # 2026-10-05 使用者裁定: critical/required/plan 的退路一律 gpt-6-luna;2026-10-08 依實測 effort
 # 由 max 降為 high(見檔頭)。optional 的主模型本身就是 luna,退到自己等於沒有退路;同日使用者
 # 裁定 gpt-5.6 全面退出(最低 gpt-6),optional 改退 gpt-6-astra/low(09-07 同一份測資 8/8)。
@@ -211,15 +226,11 @@ DIFF_FALLBACK_LEGACY_MODEL="gpt-6-luna"; DIFF_FALLBACK_LEGACY_EFFORT="high"
 # terra/medium 召回 8/15 不夠當主模型,但它是唯一有真實場景數據的次選。optional 退路取 low 是沿用
 # 10-27 合成測資「terra 的 effort 幾乎不影響召回」,terra/low 本身【未在真實 diff 驗證】;
 # optional 主模型 luna/high 也一樣只有合成測資數據(6/8),真實 diff 上未測。
-CRIT_LEGACY_MODEL="gpt-6.1-terra"; CRIT_LEGACY_EFFORT="medium"
-REQ_LEGACY_MODEL="gpt-6.1-terra";  REQ_LEGACY_EFFORT="medium"
-LOW_LEGACY_MODEL="gpt-6.1-terra";  LOW_LEGACY_EFFORT="low"
-PLAN_LEGACY_MODEL="gpt-6-luna";    PLAN_LEGACY_EFFORT="high"  # 不再沿用 plan_effort_for 的值
-# 未傳/未知嚴重度的退路(2026-10-08 使用者裁定 gpt-6.1-sol/low,原與 optional 共用 astra/low)。
-FALLBACK_LEGACY_MODEL="gpt-6.1-sol"; FALLBACK_LEGACY_EFFORT="low"
-# 計畫文件的 effort: low 起跳,因為 09-07 實測 astra/low 已經 8/8,再往上買到的是推理深度
-# 而不是覆蓋率;計畫文件量少、astra 單價高,預設不必拉到頂,嚴重度高才加深。
-plan_effort_for() {
+# --- 歷史段結束 ---
+
+# --hard 的 effort: low 起跳,因為 09-07 實測 astra/low 已經 8/8,再往上買到的是推理深度
+# 而不是覆蓋率;astra 單價高,嚴重度高才加深(high 檔位要有理由)。
+hard_effort_for() {
   case "$1" in
     critical) echo "high" ;;
     required) echo "medium" ;;
@@ -234,10 +245,8 @@ plan_effort_for() {
 # 伺服器明說要換模型,改用退路模型完成複查是實際發生的複查,不是把失敗偽裝成成功;
 # 額度用盡(RATE_LIMITED)是另一種訊息,不在此列。
 MODEL_UNAVAILABLE_PAT="not supported when using Codex with a ChatGPT account|minimal_client_version|model_not_found|does not exist or you do not have access|Selected model is at capacity"
-CONVERGE_WARN_ROUNDS=6         # doc 模式共議輪數警示線:達此輪數仍未收斂即印提醒(不阻斷)。
-                               # 無硬上限——收斂由呼叫端依每輪「收斂問句」判斷,見 header。
-CONVERGE_WARN_ROUNDS_DIFF=3    # diff 模式警示線。比 doc 嚴,因為 diff 模式的協議是「一輪
-                               # review 一次」(not per file or per fix);第 3 次就該被看見。
+MAX_ROUNDS_DOC=3               # 同一條複查線的預設上限(2026-12-04 擁有者裁定要壓 Codex 用量)。
+MAX_ROUNDS_DIFF=2              # 超過即印「超限警示」(不硬擋,見 header「收斂機制」)。
 
 # --- 成本治理(2026-08-24 新增;全部可用環境變數覆寫,預設值即建議值) ---
 # 背景(實測,非推測): 2026-08-20~24 五天內本腳本被真實執行 129 次,其中 diff 模式 107 次
@@ -599,8 +608,10 @@ SEVERITY=""
 BASE=""
 DOC=""
 KIND=""
+HARD=0
 while [ $# -gt 0 ]; do
   case "$1" in
+    --hard) HARD=1; shift ;;
     --severity|--base|--doc|--kind)
       # 缺值時 shift 2 不會位移(bash shift n > $# 失敗但不動參數),會變無限迴圈 → 先驗
       [ $# -ge 2 ] || { echo "[codex-review] 錯誤: $1 需要值。" >&2; exit 2; }
@@ -613,7 +624,9 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     -h|--help)
       echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>]"
-      echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan>"
+      echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard]"
+      echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
+      echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
       exit 0 ;;
     *) echo "[codex-review] 未知參數: $1" >&2; exit 2 ;;
   esac
@@ -632,20 +645,42 @@ if [ -n "$DOC" ] || [ -n "$KIND" ]; then
   [ -f "$DOC" ] || { echo "[codex-review] 錯誤: 找不到文件 '$DOC'(呼叫端應傳存在的檔案路徑)。" >&2; exit 2; }
   DOC_MODE=1
 fi
+if [ "$HARD" -eq 1 ] && [ "$DOC_MODE" -ne 1 ]; then
+  # 靜默忽略會讓呼叫端以為用了 astra,所以顯錯
+  echo "[codex-review] 錯誤: --hard 只用於 --doc(--kind spec|plan);diff 模式固定用 sol。" >&2
+  exit 2
+fi
 
-# --- doc 模式共議輪數警示: 輪數異常偏高時提醒強制收斂(不阻斷,照常諮詢;離線可測) ---
-# 無硬上限——收斂由呼叫端依每輪「收斂問句」判斷;這裡只是未收斂的 tripwire。
-# 迴圈狀態本來就由呼叫端記在文件的「## Cross-Check Log」小節,腳本只讀不寫,仍屬無狀態。
+# --- doc 模式超限警示: Cross-Check Log 已記滿上限輪數,本次就是超限的那一次(不阻斷;離線可測) ---
+# 迴圈狀態本來就由呼叫端記在文件的「## Cross-Check Log」小節,腳本只讀不寫。這條看的是文件紀錄,
+# 不受下方 ledger 的閒置歸零影響。
+over_limit_hint() { # $1=模式(doc|diff) $2=本次是第幾輪
+  if [ "$1" = "diff" ] && [ "$2" -eq "$((MAX_ROUNDS_DIFF + 1))" ]; then
+    echo "  超限後最多就加這一輪,而且只在前一輪有新的 Required／Critical 且已全部修完時;否則停止,未決事項依全域 AGENTS.md Response #3 處理。Codex 有週用量上限。" >&2
+  else
+    echo "  已超過上限,停止: 不自行再開輪;未決事項回報使用者,由使用者決定是否續。Codex 有週用量上限。" >&2
+  fi
+}
 if [ "$DOC_MODE" -eq 1 ]; then
   ROUNDS="$(awk '/^## Cross-Check Log/{f=1} f && /^### Round /{n++} END{print n+0}' "$DOC")"
-  if [ "$ROUNDS" -ge "$CONVERGE_WARN_ROUNDS" ]; then
-    echo "[codex-review] 警示: '$DOC' 的 Cross-Check Log 已累積 $ROUNDS 輪仍未收斂(警示線 $CONVERGE_WARN_ROUNDS)。檢查是否在追新戰線而非收斂舊問題——建議本輪後強制收斂:未決事項改記 user call 交使用者仲裁。" >&2
+  if [ "$ROUNDS" -ge "$MAX_ROUNDS_DOC" ]; then
+    echo "[codex-review] 超限警示: '$DOC' 的 Cross-Check Log 已有 $ROUNDS 輪,本次超過 doc 模式上限 $MAX_ROUNDS_DOC。" >&2
+    over_limit_hint doc "$((ROUNDS + 1))"
   fi
 fi
 
-# --- 依來源嚴重度決定模型/effort ---
-# diff 模式改用 DIFF_* 映射(見常數段);放在分派前整組替換,警告訊息印出的 fallback 名稱才會一致。
-if [ "$DOC_MODE" -eq 0 ]; then
+# --- 依模式與來源嚴重度決定模型/effort ---
+# 兩種模式先各自把四檔填好再分派,警告訊息印出的 fallback 名稱才會一致。
+if [ "$DOC_MODE" -eq 1 ]; then
+  CRIT_MODEL="$DOC_MODEL";     CRIT_EFFORT="$DOC_EFFORT"
+  REQ_MODEL="$DOC_MODEL";      REQ_EFFORT="$DOC_EFFORT"
+  LOW_MODEL="$DOC_MODEL";      LOW_EFFORT="$DOC_EFFORT"
+  FALLBACK_MODEL="$DOC_MODEL"; FALLBACK_EFFORT="$DOC_EFFORT"
+  CRIT_LEGACY_MODEL="$DOC_LEGACY_MODEL";     CRIT_LEGACY_EFFORT="$DOC_LEGACY_EFFORT"
+  REQ_LEGACY_MODEL="$DOC_LEGACY_MODEL";      REQ_LEGACY_EFFORT="$DOC_LEGACY_EFFORT"
+  LOW_LEGACY_MODEL="$DOC_LEGACY_MODEL";      LOW_LEGACY_EFFORT="$DOC_LEGACY_EFFORT"
+  FALLBACK_LEGACY_MODEL="$DOC_LEGACY_MODEL"; FALLBACK_LEGACY_EFFORT="$DOC_LEGACY_EFFORT"
+else
   CRIT_MODEL="$DIFF_CRIT_MODEL";         CRIT_EFFORT="$DIFF_CRIT_EFFORT"
   REQ_MODEL="$DIFF_REQ_MODEL";           REQ_EFFORT="$DIFF_REQ_EFFORT"
   LOW_MODEL="$DIFF_LOW_MODEL";           LOW_EFFORT="$DIFF_LOW_EFFORT"
@@ -669,11 +704,11 @@ case "$(printf '%s' "$SEVERITY" | tr '[:upper:]' '[:lower:]')" in
        LEGACY_MODEL="$FALLBACK_LEGACY_MODEL"; LEGACY_EFFORT="$FALLBACK_LEGACY_EFFORT"
        echo "[codex-review] 警告: 未知 severity '$SEVERITY',fallback $FALLBACK_MODEL/$FALLBACK_EFFORT。有效值: critical|required|optional|nit|fyi。" >&2 ;;
 esac
-# 計畫文件改用 astra(嚴重度只決定 effort)。放在嚴重度映射之後覆寫,讓未知/未傳嚴重度的
+# --hard: 改用 astra(嚴重度只決定 effort)。放在嚴重度分派之後覆寫,讓未知/未傳嚴重度的
 # 警告照常印出——呼叫端漏傳嚴重度仍然是該被看見的呼叫端錯誤。
-if [ "$DOC_MODE" -eq 1 ] && [ "$KIND" = "plan" ]; then
-  EFFORT="$(plan_effort_for "$(printf '%s' "$SEVERITY" | tr '[:upper:]' '[:lower:]')")"
-  MODEL="$PLAN_MODEL"; LEGACY_MODEL="$PLAN_LEGACY_MODEL"; LEGACY_EFFORT="$PLAN_LEGACY_EFFORT"
+if [ "$HARD" -eq 1 ]; then
+  EFFORT="$(hard_effort_for "$(printf '%s' "$SEVERITY" | tr '[:upper:]' '[:lower:]')")"
+  MODEL="$HARD_MODEL"; LEGACY_MODEL="$HARD_LEGACY_MODEL"; LEGACY_EFFORT="$HARD_LEGACY_EFFORT"
 fi
 USED_LEGACY=0   # 本次諮詢是否已改用退路模型(執行期退回);退回最多一次
 
@@ -939,9 +974,9 @@ fi
 # 狀態只放在 $CODEX_REVIEW_STATE,不碰 repo、不碰待審文件——文件裡的 Cross-Check Log 仍是
 # 收斂協議的權威來源,ledger 只補上 diff 模式先前完全沒有的輪次概念。
 if [ "$DOC_MODE" -eq 1 ]; then
-  MODE_NAME="doc"; LEDGER_TARGET="$DOC"; WARN_AT="$CONVERGE_WARN_ROUNDS"
+  MODE_NAME="doc"; LEDGER_TARGET="$DOC"; MAX_ROUNDS="$MAX_ROUNDS_DOC"
 else
-  MODE_NAME="diff"; LEDGER_TARGET="$BASE@$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"; WARN_AT="$CONVERGE_WARN_ROUNDS_DIFF"
+  MODE_NAME="diff"; LEDGER_TARGET="$BASE@$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"; MAX_ROUNDS="$MAX_ROUNDS_DIFF"
 fi
 SKEY="$(state_key "$REPO_ROOT" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
@@ -958,12 +993,14 @@ if [ "$LEDGER_TS" -gt 0 ] && [ "$(( $(now_ts) - LEDGER_TS ))" -gt "$CODEX_ROUND_
 fi
 ROUND_NO=$((PREV_ROUNDS + 1))
 
-if [ "$ROUND_NO" -ge "$WARN_AT" ]; then
-  echo "[codex-review] 警示: 這條複查線($MODE_NAME:$LEDGER_TARGET)本次是第 $ROUND_NO 次諮詢(警示線 $WARN_AT)。" >&2
+if [ "$ROUND_NO" -gt "$MAX_ROUNDS" ]; then
+  echo "[codex-review] 超限警示: 這條複查線($MODE_NAME:$LEDGER_TARGET)本次是第 $ROUND_NO 次諮詢,超過上限 $MAX_ROUNDS。" >&2
+  over_limit_hint "$MODE_NAME" "$ROUND_NO"
   if [ "$MODE_NAME" = "diff" ]; then
-    echo "  diff 模式的協議是「一輪 review 一次」(not per file or per fix)。若這是「修一處就再叫一次」,請把該輪 required/critical 全部修完後一次送出。" >&2
+    echo "  diff 模式的協議是「一輪 review 一次」(not per file or per fix),而且只在要交付的 HEAD 送審。若這是「修一處就再叫一次」,請把該輪必修項全部修完後一次送出。" >&2
+    echo "  例外: 計數輪次結束後,交付 HEAD 因併 main、CI 修正等又有沒複查過的差異時,交付契約要求的差異補審照做,用 --base <上次審過的 commit> 只送差異;它又出現新的必修就停下回報。" >&2
   else
-    echo "  檢查是否在追新戰線而非收斂舊問題——建議本輪後強制收斂:未決事項改記 user call 交使用者仲裁。" >&2
+    echo "  檢查是否在追新戰線而非收斂舊問題。" >&2
   fi
 fi
 

@@ -6,7 +6,7 @@
 # model/effort 同時出現在 agent frontmatter、description、三份文件的表格與派工範例；
 # hooks.json、hooks/*.sh、tests/ 三者要互相對得上；文件裡指向檔案的路徑會隨檔案搬動
 # 而過時。這些在改的當下都看起來「只是改一個地方」，漏掉的那一處不會報錯，只會讓某天的
-# 派工悄悄走錯檔位（Agent tool 沒有 effort 參數，寫錯的下場是檔位不受 tier 控制：
+# 派工悄悄走錯檔位（派工時沒帶 effort 的話，寫錯的下場是檔位不受 tier 控制：
 # 同模型繼承 session，不同模型落到該模型的預設）。
 # 一條什麼都沒比對到的檢查和「通過」外表一模一樣，所以每條檢查在 tests/check-plugin.test.sh
 # 都有一個會讓它失敗的 fixture。
@@ -441,7 +441,7 @@ BEGIN {
     if (!(infm && line ~ /^model:/)) {
       for (i = 1; i <= nt; i++) {
         if (tt[i] == "M" && (tv[i] == "sonnet" || tv[i] == "haiku" || tv[i] == "fable") && index(line, "eng-flow:tier-") == 0) {
-          bad("dispatch-model", "model 值為 " tv[i] " 的派工寫法同一行沒有 eng-flow:tier-*（Agent tool 不能帶 effort，檔位不受 tier 控制：同模型繼承 session，不同模型落到該模型的預設）；若是刻意舉的反例，行尾加 " MARK)
+          bad("dispatch-model", "model 值為 " tv[i] " 的派工寫法同一行沒有 eng-flow:tier-*（沒帶 effort 時檔位不受 tier 控制：同模型繼承 session，不同模型落到該模型的預設）；若是刻意舉的反例，行尾加 " MARK)
           break
         }
       }

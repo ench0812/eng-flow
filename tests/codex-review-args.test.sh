@@ -2,7 +2,7 @@
 # Table-driven tests for scripts/codex-review.sh doc mode.
 # 測三類離線可驗證的行為(不需要 codex、不會真的跑 review):
 #   1. exit-2 呼叫端合約
-#   2. doc 模式輪數警示(無硬上限;>= 警示線印「警示」但照常續跑,絕不 STOP)
+#   2. 輪數超限警示(預設上限 diff 2 輪、doc 3 輪;超過印「超限警示」但照常續跑,絕不 STOP)
 #   3. rate limit 判定(直接抽腳本裡的 pattern 與函式來測,不另抄一份以免 drift)
 # 合法呼叫的正向路徑由人工 E2E 覆蓋(stub 測不出 codex flag 錯誤——歷史教訓)。
 # Run: bash tests/codex-review-args.test.sh   (exit 0 = all pass)
@@ -144,22 +144,30 @@ check "--kind 缺值"         2 --doc "$DOC" --kind
 check "--severity 缺值"     2 --severity
 check "help"                0 -h
 
+check "--hard 不可用於 diff 模式"     2 --hard --severity required
+check "--hard 與 --base 同傳也拒絕"   2 --hard --base main --severity required
+check_out "拒絕理由要講明只用於 doc"  2 "[-]-hard 只用於" --hard --severity required
+check_out "help 列出 --hard"          0 "[-]-hard" -h
+
 make_doc "$FIX/r9.md" 9
-make_doc "$FIX/r6.md" 6
-make_doc "$FIX/r5.md" 5
+make_doc "$FIX/r3.md" 3
+make_doc "$FIX/r2.md" 2
 make_doc "$FIX/r0.md" 0
-check_out    "6 輪達警示線 → 印警示"     0 "警示"   --doc "$FIX/r6.md" --kind spec --severity required
-check_out    "6 輪達警示線 → 仍續跑"     0 "SKIP:"  --doc "$FIX/r6.md" --kind spec --severity required
-check_absent "6 輪 → 絕不 STOP"          0 "STOP:"  --doc "$FIX/r6.md" --kind spec --severity required
-check_out    "9 輪遠超警示線 → 仍只警示" 0 "警示"   --doc "$FIX/r9.md" --kind plan --severity critical
-check_out    "5 輪未達警示線 → 續跑"     0 "SKIP:"  --doc "$FIX/r5.md" --kind spec --severity required
-check_absent "5 輪未達警示線 → 無警示"   0 "警示"   --doc "$FIX/r5.md" --kind spec --severity required
+# doc 上限 3 輪: Log 已有 3 輪 = 本次是第 4 輪,超限;已有 2 輪 = 本次是第 3 輪,仍在上限內
+check_out    "Log 已 3 輪(本次第 4)→ 超限警示" 0 "超限警示" --doc "$FIX/r3.md" --kind spec --severity required
+check_out    "超限 → 仍續跑"             0 "SKIP:"  --doc "$FIX/r3.md" --kind spec --severity required
+check_absent "超限 → 絕不 STOP"          0 "STOP:"  --doc "$FIX/r3.md" --kind spec --severity required
+check_out    "9 輪遠超上限 → 仍只警示"   0 "超限警示" --doc "$FIX/r9.md" --kind plan --severity critical
+check_out    "doc 超限提示要講停止"      0 "已超過上限,停止" --doc "$FIX/r3.md" --kind spec --severity required
+check_absent "doc 超限不得暗示可再加輪"  0 "最多就加這一輪"  --doc "$FIX/r3.md" --kind spec --severity required
+check_out    "Log 已 2 輪(本次第 3)→ 續跑" 0 "SKIP:" --doc "$FIX/r2.md" --kind spec --severity required
+check_absent "Log 已 2 輪 → 無警示"      0 "警示"   --doc "$FIX/r2.md" --kind spec --severity required
 check_out    "無 Round 紀錄 → 續跑"      0 "SKIP:"  --doc "$FIX/r0.md" --kind plan --severity required
 
 # 警示必須走 stderr——stdout 是 review 內容串流,污染即插入雜訊(fd 調度回歸點)
-w_out="$(HOME="$FIX" PATH="/usr/bin:/bin" bash "$SCRIPT" --doc "$FIX/r6.md" --kind spec --severity required 2>/dev/null)"
+w_out="$(HOME="$FIX" PATH="/usr/bin:/bin" bash "$SCRIPT" --doc "$FIX/r9.md" --kind spec --severity required 2>/dev/null)"
 if printf '%s\n' "$w_out" | grep -q "警示"; then echo "FAIL [警示不得進 stdout] out=$w_out"; fail=$((fail+1)); else pass=$((pass+1)); fi
-w_err="$(HOME="$FIX" PATH="/usr/bin:/bin" bash "$SCRIPT" --doc "$FIX/r6.md" --kind spec --severity required 2>&1 1>/dev/null)"
+w_err="$(HOME="$FIX" PATH="/usr/bin:/bin" bash "$SCRIPT" --doc "$FIX/r9.md" --kind spec --severity required 2>&1 1>/dev/null)"
 if printf '%s\n' "$w_err" | grep -q "警示"; then pass=$((pass+1)); else echo "FAIL [警示必須在 stderr] err=$w_err"; fail=$((fail+1)); fi
 
 # --- rate limit 判定 ---
@@ -484,14 +492,21 @@ for f in "$LG"/*.state; do printf 'rounds=???\nlast_ts=abc\n' > "$f"; done
 O4="$(run2)"
 ok "ledger 損毀 → 當 0 續跑"         has "round=1" "$O4"
 
-# 輪數警示: 把 ledger 直接推到警示線前一格,下一次必須印警示
-printf '# F\nv4\n' > "$D2"
-for f in "$LG"/*.state; do   # 不用 sed -i: BSD sed 需要備份後綴參數,在 macOS 會直接報錯
-  { echo "rounds=5"; grep -v '^rounds=' "$f"; } > "$f.tmp" && mv "$f.tmp" "$f"
-done
+# 輪數警示: doc 上限 3。把 ledger 推到「本次是第 3 次」不印,再推到「第 4 次」必須印超限警示
+set_rounds() { # $1=ledger 目錄 $2=rounds   (不用 sed -i: BSD sed 需要備份後綴參數,在 macOS 會直接報錯)
+  local f
+  for f in "$1"/*.state; do { echo "rounds=$2"; grep -v '^rounds=' "$f"; } > "$f.tmp" && mv "$f.tmp" "$f"; done
+}
+printf '# F\nv4\n' > "$D2"; set_rounds "$LG" 2
+O5a="$(run2)"
+ok "doc 第 3 次(=上限)→ 不印超限"    hasnt "超限警示" "$O5a"
+printf '# F\nv5\n' > "$D2"; set_rounds "$LG" 3
 O5="$(run2)"
-ok "doc 6 輪 → ledger 印警示"        has "第 6 次諮詢" "$O5"
+ok "doc 第 4 次 → ledger 印超限警示"  has "超限警示.*第 4 次諮詢.*上限 3" "$O5"
 ok "警示仍不阻斷"                    has "完成(" "$O5"
+ok "doc ledger 超限提示: 停止"        has "已超過上限,停止" "$O5"
+ok "doc ledger 超限提示: 不給加輪"    hasnt "最多就加這一輪" "$O5"
+ok "doc 超限提示: 不建議 --base 補審" hasnt "差異補審照做" "$O5"
 
 # diff 模式排除清單: 用真的 git repo 驗 pathspec 組裝(組錯 git 會直接報錯)
 GR="$STUB2/repo"; mkdir -p "$GR"
@@ -571,17 +586,28 @@ ok "diff stderr: 無效 pathspec → exit 1"         test "$rc9" -eq 1
 ok "diff stderr: 無效 pathspec → FAILED"         has "FAILED: 排除 pathspec 無效" "$O9"
 ok "diff stderr: 帶出 git 錯誤原文"               has "git 訊息: .*magic" "$O9"
 
-# diff 模式輪次警示: 協議是「一輪一次」,所以警示線比 doc 嚴(預設 3)。
+# diff 模式輪次警示: 上限 2 輪,第 3 次起超限。
 # 每輪都改內容,避免被「與上一輪相同」的去重攔截擋掉。
-LG6="$STUB2/lg6"; DIFF_OUT=""
+LG6="$STUB2/lg6"; DIFF_OUT=""; DIFF_OUT2=""
 for i in 1 2 3; do
   ( cd "$GR" && printf 'v%s\n' "$i" > f.txt )
   DIFF_OUT="$(cd "$GR" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$LG6" CODEX_REVIEW_LOG="$STUB2/u6.tsv" bash "$SCRIPT" --severity required --base main 2>&1)"
+  [ "$i" -eq 2 ] && DIFF_OUT2="$DIFF_OUT"
 done
-ok "diff 第 3 輪 → 印警示"           has "第 3 次諮詢" "$DIFF_OUT"
+ok "diff 第 2 輪(=上限)→ 不印超限"   hasnt "超限警示" "$DIFF_OUT2"
+ok "diff 第 2 輪確實送出"             has "fresh round=2" "$DIFF_OUT2"
+ok "diff 第 3 輪 → 印超限警示"        has "超限警示.*第 3 次諮詢.*上限 2" "$DIFF_OUT"
+ok "diff 超限仍不阻斷"                has "完成(" "$DIFF_OUT"
+ok "diff 超限提示: 最多只加一輪"      has "超限後最多就加這一輪" "$DIFF_OUT"
+ok "diff 第 3 輪尚未叫停"             hasnt "已超過上限,停止" "$DIFF_OUT"
+ok "diff 超限提示: 保留 HEAD 差異補審" has "差異補審照做,用 --base" "$DIFF_OUT"
 ok "diff 警示點名協議"               has "not per file or per fix" "$DIFF_OUT"
 ok "diff 警示標的不重複前綴"         has "複查線(diff:main@" "$DIFF_OUT"
 ok "diff 複查線含目前分支"           has "複查線(diff:main@main)" "$DIFF_OUT"
+( cd "$GR" && printf 'v4\n' > f.txt )
+DIFF_OUT4="$(cd "$GR" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$LG6" CODEX_REVIEW_LOG="$STUB2/u6.tsv" bash "$SCRIPT" --severity required --base main 2>&1)"
+ok "diff 第 4 輪 → 叫停"              has "已超過上限,停止" "$DIFF_OUT4"
+ok "diff 第 4 輪不得暗示可再加輪"     hasnt "最多就加這一輪" "$DIFF_OUT4"
 
 # 輪次要能重置: 沒有重置的話,一個 repo 用滿警示線之後往後每次都警示,警示就退化成雜訊。
 # 這裡把 last_ts 往前推到重置門檻之外,下一次必須從第 1 輪重新起算。
@@ -1109,13 +1135,18 @@ rm -rf "$STUB2"
 # 只剩執行期退回: 伺服器以「模型不可用」拒絕主模型時改用退路一次。client 版本前置檢查已於
 # 2026-10-08 移除(環境一律保持最新版)。負控組的重點: 一般錯誤【不可】觸發退回(否則真失敗
 # 會被舊模型掩蓋成成功)。
-# 模型名一律從腳本讀出來斷言——映射表改了測試不必跟著改,也不會因為寫死舊值而恆綠。
-map() { sed -n "s/^$1=\"\([^\"]*\)\".*/\1/p" "$SCRIPT" | head -1; }
-REQ_NEW="$(map REQ_MODEL)";  REQ_OLD="$(map REQ_LEGACY_MODEL)"
-CRIT_NEW="$(map CRIT_MODEL)"; CRIT_OLD="$(map CRIT_LEGACY_MODEL)"
-LOW_NEW="$(map LOW_MODEL)";  LOW_OLD="$(map LOW_LEGACY_MODEL)"
-PLAN_NEW="$(map PLAN_MODEL)"; PLAN_OLD="$(map PLAN_LEGACY_MODEL)"
-ok "退路: 映射表讀得到(否則以下斷言全部沒意義)" test -n "$REQ_NEW" -a -n "$REQ_OLD" -a -n "$CRIT_NEW" -a -n "$CRIT_OLD" -a -n "$LOW_NEW" -a -n "$LOW_OLD" -a -n "$PLAN_NEW" -a -n "$PLAN_OLD"
+# 模型名一律從腳本讀出來斷言——映射表改了測試不必跟著改,也不會因為寫死舊值而恆綠;
+# 裁定值另外用字面值鎖一次(只用 map 讀預期值的話,常數被改錯測試照樣綠)。
+map() { sed -n "s/.*\(^\|; *\)$1=\"\([^\"]*\)\".*/\2/p" "$SCRIPT" | head -1; }
+DOC_NEW="$(map DOC_MODEL)";   DOC_OLD="$(map DOC_LEGACY_MODEL)"
+HARD_NEW="$(map HARD_MODEL)"; HARD_OLD="$(map HARD_LEGACY_MODEL)"
+ok "退路: 映射表讀得到(否則以下斷言全部沒意義)" test -n "$DOC_NEW" -a -n "$DOC_OLD" -a -n "$HARD_NEW" -a -n "$HARD_OLD"
+ok "裁定值(2026-12-04): doc 預設 gpt-6.2-sol"    test "$DOC_NEW" = "gpt-6.2-sol"
+ok "裁定值: doc 退路 gpt-6.1-sol"                test "$DOC_OLD" = "gpt-6.1-sol"
+ok "裁定值: --hard 用 gpt-6-astra"               test "$HARD_NEW" = "gpt-6-astra"
+ok "裁定值: --hard 退路是預設的 sol"             test "$HARD_OLD" = "gpt-6.2-sol"
+# 除了 HARD_MODEL 之外,任何模型常數都不得是 astra(不留下會自動選 astra 的路徑)
+ok "靜態: 只有 HARD_MODEL 可以指向 astra"        test "$(grep -v '^[[:space:]]*#' "$SCRIPT" | grep -oE '[A-Z_]+="gpt-[0-9.]+-astra"')" = 'HARD_MODEL="gpt-6-astra"'
 
 FB="$(tmpd)"; need_tmp "$FB" FB
 cat > "$FB/codex" <<'STUBEOF'
@@ -1148,41 +1179,38 @@ exit 0
 STUBEOF
 chmod +x "$FB/codex"
 FB_N=0
-fb_run() { # $1=severity $2=版本(空=讀不出) $3=模式 [$4=kind,預設 spec] → 設 FB_OUT/FB_RC/FB_CALLS
-           # reject-new 模式要拒絕的模型由呼叫端以 FB_REJECT=<模型> fb_run ... 指名
-  FB_N=$((FB_N+1)); : > "$FB/log$FB_N"
+fb_run() { # $1=severity $2=版本(空=讀不出) $3=模式 [$4=kind,預設 spec] → 設 FB_OUT/FB_RC/FB_CALLS/FB_SENT
+           # reject-new 模式要拒絕的模型由呼叫端以 FB_REJECT=<模型> fb_run ... 指名;FB_HARD=--hard 帶旗標
+  FB_N=$((FB_N+1)); : > "$FB/log$FB_N"; : > "$FB/log$FB_N.eff"
   FB_OUT="$(PATH="$FB:$PATH" FB_VER="$2" FB_MODE="$3" FB_LOG="$FB/log$FB_N" FB_REJECT="${FB_REJECT:-}" \
     CODEX_REVIEW_STATE="$FB/state$FB_N" CODEX_REVIEW_LOG="$FB/usage.tsv" \
-    bash "$SCRIPT" --doc "$STUB_DOC" --kind "${4:-spec}" --severity "$1" 2>&1)"; FB_RC=$?
+    bash "$SCRIPT" --doc "$STUB_DOC" --kind "${4:-spec}" --severity "$1" ${FB_HARD:-} 2>&1)"; FB_RC=$?
   FB_CALLS="$(tr '\n' ' ' < "$FB/log$FB_N" | sed 's/ $//')"
+  FB_SENT="$(tr '\n' ' ' < "$FB/log$FB_N.eff" | sed 's/ $//')"
 }
 
 # 2026-10-08 起不做 client 版本前置判斷: 即使 --version 回報很舊的版本,也只送主模型、不降級
 # (版本過舊時由伺服器拒絕、走執行期退回)。有人把前置降級加回來,這一組會轉紅。
 fb_run required 0.150.0 ok
-ok "不做版本前置: 舊版號也只送主模型"           test "$FB_CALLS" = "$REQ_NEW"
+ok "不做版本前置: 舊版號也只送主模型"           test "$FB_CALLS" = "$DOC_NEW"
 ok "不做版本前置: 不得出現改用舊模型"           hasnt "改用舊模型" "$FB_OUT"
 
-FB_REJECT="$REQ_NEW" fb_run required 0.160.0 reject-new
+FB_REJECT="$DOC_NEW" fb_run required 0.160.0 reject-new
 ok "退路/執行期: 新模型被拒 → rc 0"             test "$FB_RC" -eq 0
-ok "退路/執行期: 先問新模型再問舊模型"          test "$FB_CALLS" = "$REQ_NEW $REQ_OLD"
-ok "退路/執行期: 有印出伺服器不接受的注意"       has "伺服器不接受 $REQ_NEW" "$FB_OUT"
+ok "退路/執行期: 先問新模型再問舊模型"          test "$FB_CALLS" = "$DOC_NEW $DOC_OLD"
+ok "退路/執行期: 有印出伺服器不接受的注意"       has "伺服器不接受 $DOC_NEW" "$FB_OUT"
 ok "退路/執行期: 完成行標出已退回"             has "已退回舊模型" "$FB_OUT"
-ok "退路/執行期: 退路 effort 是 medium"         has "模型=$REQ_OLD/medium" "$FB_OUT"
+ok "退路/執行期: 退路 effort 是 medium"         has "模型=$DOC_OLD/medium" "$FB_OUT"
 
-FB_REJECT="$REQ_NEW" fb_run required 0.160.0 capacity
+FB_REJECT="$DOC_NEW" fb_run required 0.160.0 capacity
 ok "退路/容量已滿: rc 0"                        test "$FB_RC" -eq 0
-ok "退路/容量已滿: 先問新模型再問退路"          test "$FB_CALLS" = "$REQ_NEW $REQ_OLD"
+ok "退路/容量已滿: 先問新模型再問退路"          test "$FB_CALLS" = "$DOC_NEW $DOC_OLD"
 ok "退路/容量已滿: 完成行標出已退回"            has "已退回舊模型" "$FB_OUT"
 ok "退路/容量已滿: 不得被當成額度用盡"          hasnt "RATE_LIMITED" "$FB_OUT"
 
-FB_REJECT="$CRIT_NEW" fb_run critical 0.160.0 reject-new
-ok "退路/critical 檔: 退到 critical 自己的舊模型" test "$FB_CALLS" = "$CRIT_NEW $CRIT_OLD"
-ok "退路/critical 檔: 退路 effort 是 medium"     has "模型=$CRIT_OLD/medium" "$FB_OUT"
-
 fb_run required 0.160.0 reject-all
 ok "退路/兩個都被拒: FAILED(rc 1)"              test "$FB_RC" -eq 1
-ok "退路/兩個都被拒: 只退一次,不無限重試"        test "$FB_CALLS" = "$REQ_NEW $REQ_OLD"
+ok "退路/兩個都被拒: 只退一次,不無限重試"        test "$FB_CALLS" = "$DOC_NEW $DOC_OLD"
 ok "退路/兩個都被拒: 指出舊模型可能也已退役"      has "都被伺服器拒絕" "$FB_OUT"
 # 不做版本判斷後,client 意外落後也是這個症狀;訊息要先叫人確認升級,不能只叫人改映射表
 ok "退路/兩個都被拒: 提示先確認 codex CLI 最新"   has "codex CLI 意外落後" "$FB_OUT"
@@ -1190,52 +1218,48 @@ ok "退路/兩個都被拒: 提示先確認 codex CLI 最新"   has "codex CLI �
 # 負控組 1: 一般錯誤不可觸發退回——否則「複查沒發生」會被偽裝成「用舊模型複查過了」
 fb_run required 0.160.0 generic
 ok "退路/負控(一般錯誤): 仍是 FAILED"            test "$FB_RC" -eq 1
-ok "退路/負控(一般錯誤): 只問一次、不退回"        test "$FB_CALLS" = "$REQ_NEW"
+ok "退路/負控(一般錯誤): 只問一次、不退回"        test "$FB_CALLS" = "$DOC_NEW"
 ok "退路/負控(一般錯誤): 不得出現改用舊模型"      hasnt "改用舊模型" "$FB_OUT"
 
 fb_run required 0.160.0 ok
-ok "退路/正常: 模型可用 → 只用新模型"           test "$FB_CALLS" = "$REQ_NEW"
+ok "退路/正常: 模型可用 → 只用新模型"           test "$FB_CALLS" = "$DOC_NEW"
 ok "退路/正常: 完成行不得標退回"                 hasnt "已退回舊模型" "$FB_OUT"
 
-FB_REJECT="$LOW_NEW" fb_run optional 0.160.0 reject-new
-ok "退路/optional 檔: 退到 optional 自己的舊模型" test "$FB_CALLS" = "$LOW_NEW $LOW_OLD"
-# 主模型 high、退路 low,所以這行分辨得出「固定值」與「沿用主模型 effort」
-ok "退路/optional 檔: 退路 effort 是 low"       has "模型=$LOW_OLD/low" "$FB_OUT"
+# --- doc 模式預設(2026-12-04 擁有者裁定): spec 與 plan、任何嚴重度都是 gpt-6.2-sol/medium ---
+for kind in spec plan; do
+  for sev in critical required optional nit fyi "" bogus; do
+    fb_run "$sev" 0.160.0 ok "$kind"
+    ok "doc/$kind/${sev:-未指定}: 實際送出 gpt-6.2-sol/medium、只問一次" test "$FB_SENT" = "gpt-6.2-sol/medium"
+  done
+done
+fb_run "" 0.160.0 ok plan
+ok "doc/未指定: 照樣警告呼叫端補傳"        has "未傳 --severity" "$FB_OUT"
+ok "doc/未指定: 警告印出 doc 的 fallback"  has "fallback gpt-6.2-sol/medium" "$FB_OUT"
+fb_run bogus 0.160.0 ok plan
+ok "doc/未知嚴重度: 照樣警告"              has "未知 severity" "$FB_OUT"
+# 沒有 --hard 時,主模型與退路都不得碰 astra(被拒、兩個都被拒皆然)
+for kind in spec plan; do
+  for sev in critical required optional ""; do
+    FB_REJECT="gpt-6.2-sol" fb_run "$sev" 0.160.0 reject-new "$kind"
+    ok "doc/$kind/${sev:-未指定}/退路: gpt-6.2-sol → gpt-6.1-sol/medium,不碰 astra" \
+       test "$FB_SENT" = "gpt-6.2-sol/medium gpt-6.1-sol/medium"
+  done
+done
 
-# 未傳/未知嚴重度: 主模型 luna/high(2026-10-28 隨 optional 改回),退路 gpt-6.1-sol/low(2026-10-08
-# 使用者裁定)。字面值斷言是刻意的: 只用 map 從腳本讀預期值的話,常數被改錯測試照樣綠。
-FBK_NEW="$(map FALLBACK_MODEL)"; FBK_OLD="$(map FALLBACK_LEGACY_MODEL)"
-ok "未指定/裁定值: 主模型 gpt-6-luna"    test "$FBK_NEW" = "gpt-6-luna"
-ok "未指定/裁定值: 退路 gpt-6.1-sol"     test "$FBK_OLD" = "gpt-6.1-sol"
-fb_run "" 0.160.0 ok
-ok "未指定: 用 fallback 主模型、只問一次"  test "$FB_CALLS" = "$FBK_NEW"
-ok "未指定: effort 是 high"               has "模型=$FBK_NEW/high" "$FB_OUT"
-ok "未指定: 照樣警告呼叫端補傳"           has "未傳 --severity" "$FB_OUT"
-FB_REJECT="$FBK_NEW" fb_run "" 0.160.0 reject-new
-ok "未指定/退路: 先問 luna 再問 sol"      test "$FB_CALLS" = "$FBK_NEW $FBK_OLD"
-ok "未指定/退路: 退路 effort 是 low"       has "模型=$FBK_OLD/low" "$FB_OUT"
-fb_run bogus 0.160.0 ok
-ok "未知嚴重度: 同 fallback 主模型"        test "$FB_CALLS" = "$FBK_NEW"
-ok "未知嚴重度: 照樣警告"                 has "未知 severity" "$FB_OUT"
-
-# 計畫文件: 不論嚴重度都用 PLAN_MODEL,嚴重度只決定 effort;spec 仍走一般映射(對照)
-fb_run required 0.160.0 ok plan
-ok "計畫/required: 用計畫專用模型"               test "$FB_CALLS" = "$PLAN_NEW"
-ok "計畫/required: effort 是 medium"            has "模型=$PLAN_NEW/medium" "$FB_OUT"
-fb_run optional 0.160.0 ok plan
-ok "計畫/optional: 仍用計畫專用模型、effort low"  has "模型=$PLAN_NEW/low" "$FB_OUT"
-fb_run critical 0.160.0 ok plan
-ok "計畫/critical: effort high"                 has "模型=$PLAN_NEW/high" "$FB_OUT"
-fb_run required 0.160.0 ok spec
-ok "計畫/對照: spec 不受影響、走一般映射"         test "$FB_CALLS" = "$REQ_NEW"
-FB_REJECT="$PLAN_NEW" fb_run required 0.160.0 reject-new plan
-ok "計畫/退路: 計畫模型被拒 → 退到計畫專用舊模型" test "$FB_CALLS" = "$PLAN_NEW $PLAN_OLD"
-# 計畫的退路 effort 固定(2026-10-05 裁定 max、2026-10-08 依實測改 high),不沿用計畫 effort
-# (這裡是 required → medium,所以 high 仍能分辨「固定值」與「沿用」)
-ok "計畫/退路: 退路 effort 是 high、不沿用計畫 effort" has "模型=$PLAN_OLD/high" "$FB_OUT"
+# --- --hard: astra 只在呼叫端明確要求時使用;effort 隨嚴重度 ---
+for kind in spec plan; do
+  for row in "critical high" "required medium" "optional low" "unset low"; do
+    set -- $row; sev="$1"; [ "$sev" = unset ] && sev=""
+    FB_HARD=--hard fb_run "$sev" 0.160.0 ok "$kind"
+    ok "hard/$kind/$1: 實際送出 gpt-6-astra/$2" test "$FB_SENT" = "gpt-6-astra/$2"
+  done
+done
+FB_HARD=--hard FB_REJECT="gpt-6-astra" fb_run critical 0.160.0 reject-new plan
+ok "hard/退路: astra 被拒 → gpt-6.2-sol/medium(不沿用 --hard 的 effort)" \
+   test "$FB_SENT" = "gpt-6-astra/high gpt-6.2-sol/medium"
+ok "hard/退路: 完成行標出已退回"   has "已退回舊模型" "$FB_OUT"
 
 # --- diff 模式專用映射(2026-11-18 真實 diff 重放＋使用者裁定) ---
-# doc/spec 沿用共用常數(上面整組 fb_run 都是 --doc spec,即對照組);diff 模式整組換成 DIFF_*。
 # 字面值斷言是刻意的: 只用 map 讀預期值的話,常數改錯測試照樣綠;換模型時要同時改這裡。
 DR="$FB/drepo"; mkdir -p "$DR"
 ( cd "$DR" && git init -q . && git config user.email t@t.t && git config user.name t \
@@ -1269,10 +1293,6 @@ for row in "critical gpt-6.1-sol medium medium" "required gpt-6.1-sol medium med
   ok "diff/${1:-未指定}/退路: 實際送出兩次的模型/effort" test "$FB_SENT" = "gpt-6.2-sol/$4 $2/$3"
   ok "diff/${1:-未指定}/退路: 完成行標出已退回"     has "已退回舊模型" "$FB_OUT"
 done
-# 對照: 同一個嚴重度在 doc/spec 仍走共用常數(6.2 在 doc 上未測)
-fb_run required 0.160.0 ok spec
-ok "diff/對照: spec 的 required 仍是共用常數"     test "$FB_CALLS" = "$REQ_NEW"
-ok "diff/對照: 共用常數不是 6.2(doc 未測不得連帶換)" test "$REQ_NEW" != "gpt-6.2-sol"
 rm -rf "$FB"
 
 rm -rf "$STUB"

@@ -76,6 +76,7 @@ The spec the user reviews must be the **converged result of Claude and Codex co-
    ```bash
    bash ${CLAUDE_PLUGIN_ROOT}/scripts/codex-review.sh --doc docs/specs/YYYY-MM-DD-<topic>-design.md --kind spec --severity <level>
    ```
+   Add `--hard` only when `references/model-routing.md` (*When to pass --hard*) applies, and note the reason in the round's log line.
    Set `<level>` **once** by your own risk assessment of this design and keep it for every round (severity is your input — never let the script re-triage it; over-estimate when unsure): cross-system / security-sensitive / data migration / irreversible operations → `critical`; normal feature → `required`; small local design → `optional`.
 2. **Triage** — for each Codex item decide: **adopt** (revise the spec), **reject** (record why), or **user call** (genuine judgment call you can't settle). Never silently drop an item.
 3. **Log** — append the round to a `## Cross-Check Log` section at the very end of the spec, one table per round, closed by the round's convergence line:
@@ -87,10 +88,10 @@ The spec the user reviews must be the **converged result of Claude and Codex co-
    > 收斂問句:<Codex 的問句> → 續輪 / 收斂（一句理由）
    ```
    The log is the loop's only state: Codex reads it next round, won't re-raise settled items, and may dissent once on a rejection (marked `[異議]`) — a dissent you can't resolve becomes *user call*. Keep the log after approval (decision record).
-4. **Converge** — **no consultation cap.** Codex ends every reply with one line, `收斂問句:<its single most important open question>` (or `無`). That question plus this round's adoptions drive your continue/stop call each round — and the loop's default is to stop:
+4. **Converge** — **at most 3 rounds** (Codex has a weekly usage limit; see `references/model-routing.md`, *Convergence protocol*). Codex ends every reply with one line, `收斂問句:<its single most important open question>` (or `無`). That question plus this round's adoptions drive your continue/stop call each round — and the loop's default is to stop:
    - **Continue** another round only if (a) this round adopted a Critical/Required change Codex hasn't seen yet, or (b) the 收斂問句 is substantive (answering it would change this spec), in scope, and not already dispositioned in the Cross-Check Log.
    - **Stop** in every other case: Codex replies「無重大補充」or 收斂問句 is 無; the question repeats a settled item; it expands scope beyond the spec's goal (record it as *user call* or out-of-scope — don't chase it); or answering it wouldn't change the doc.
-   - **Convergence duty is yours, not Codex's:** every extra round must shrink the open-question set, never widen it. If Codex opens a new front unrelated to prior rounds, don't follow — log it, force-converge, hand the remainder to the user. The script prints a non-blocking `警示` once the Cross-Check Log holds ≥6 `### Round` entries; treat it as "force-converge now".
+   - **Convergence duty is yours, not Codex's:** every extra round must shrink the open-question set, never widen it. If Codex opens a new front unrelated to prior rounds, don't follow — log it, force-converge, hand the remainder to the user. The script prints a non-blocking `超限警示` once the Cross-Check Log already holds 3 `### Round` entries; do not go past it on your own: report what is still open and let the user decide.
 
 If the script answers `[codex-review] RATE_LIMITED:` the consultation did not happen: do not retry it, do not log a `### Round` for it, and go straight to the Gate with the spec as it stands. Say so in one line. A later flow calls codex again as normal.
 
