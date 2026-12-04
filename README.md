@@ -29,17 +29,7 @@ Streamlined engineering workflow skills for Claude Code — merged from [superpo
 
 `hooks/iso-scan-write.sh` (PreToolUse Write|Edit) and `hooks/iso-scan-bash.sh` (PreToolUse Bash) — block hardcoded secrets, banned crypto, `--no-verify`, and remote-content-piped-to-shell; ask before destructive git operations. Both need `jq` on PATH — **without it they fail open and scan nothing**.
 
-`hooks/git-unpushed-check.sh` (Stop) — catches work that is committed locally but never pushed, at the moment the risk becomes real: the end of a turn. Reports the repo, how far ahead it is, and the commit subjects; it never pushes on its own.
-
-Guarantees that matter:
-
-- **No network.** Compares against the local remote-tracking ref only, so no fetch, no credential prompt. Ordinary staleness (someone else pushed, you have not fetched) can only make it *over*-report. **Known blind spot, accepted deliberately:** if the remote branch was force-pushed over or deleted, the local tracking ref still contains `HEAD`, the check stays quiet, and those commits are in fact no longer on the remote. Closing that gap requires a fetch on every turn — network round-trip plus credential prompts — which is not a trade worth making for a background safety net.
-- **Warns once per state.** A Stop hook's `additionalContext` continues the conversation, so re-warning on an unchanged condition would loop forever. Keyed on (session, repo, HEAD) — a new commit warns again, an unchanged one stays quiet.
-- **No upstream is reported by severity, not as worst case.** A branch cut from `origin/main` with no tracking set still has all its commits on the remote; saying "no backup" there is crying wolf, and warnings that cry wolf get ignored. The hook checks whether `HEAD` is contained in any remote-tracking ref and words the message accordingly.
-
-**Scope is the set of repos this session actually touched** — read from the transcript: every `cwd` that appeared, plus the directory of every file a Write/Edit acted on. Neither extreme works: checking only the current directory misses work you `cd`'d away from (or gives nothing when the cwd is not a repo), while scanning every repo on the machine reports projects unrelated to this session — and a warning that fires about things you are not working on gets ignored, which is the same as no warning at all. Each path resolves to its **innermost** repo: a repo nested inside another repo (or a linked worktree living under one) is checked on its own even when the session's cwd is the outer repo, and nested repos the session never touched are not scanned.
-
-Measured ~700 ms per turn against a 4.7 MB transcript, and it scales with transcript size rather than with how many repos exist on disk. `~/.claude/git-guard-roots` still works (one root per line, scanned to depth 3) but is now an explicit *addition* for repos you want watched whether or not you touched them — most setups do not need it.
+The unpushed-commit Stop reminder (git-guard, the git-unpushed-check Stop hook) was **removed in 1.55.0** (owner ruling 2026-12-04: 「拿掉 git-guard，這個多餘的提醒，直接靠模型自己的能力判斷」). Every session re-answered the same reminder for a repo that intentionally has no remote; whether to push is now left to the model and the repo rules. The last version is in git history before 1.55.0.
 
 ## Tools
 

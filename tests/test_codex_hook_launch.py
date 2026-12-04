@@ -159,35 +159,6 @@ class HostProtocolBoundary(unittest.TestCase):
                  mock.patch.object(launch.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, b'')):
                 self.assertEqual(launch.main(), 2)
 
-    def test_stop_failure_allows_with_warning(self):
-        spec = importlib.util.spec_from_file_location('launcher_stop', ROOT/'scripts/codex_hook_launch.py')
-        launch = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(launch)
-        for active in (False, True):
-            for failure in ('missing-bash', 'timeout', 'child-exit', 'runtime', 'interrupt', 'early-exit'):
-                output, errors = io.StringIO(), io.StringIO()
-                finder_error = {'runtime': RuntimeError('fake private payload'),
-                                'interrupt': KeyboardInterrupt('fake private payload'),
-                                'early-exit': SystemExit(0)}.get(failure)
-                child_error = subprocess.TimeoutExpired('fixture', 27) if failure == 'timeout' else None
-                with self.subTest(active=active, failure=failure), \
-                     mock.patch.object(launch, 'find_bash', return_value=None if failure == 'missing-bash'
-                                       else Path('fixture-bash'), side_effect=finder_error), \
-                     mock.patch.object(launch.subprocess, 'run', side_effect=child_error,
-                                       return_value=subprocess.CompletedProcess([], 124)), \
-                     mock.patch.object(sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(json.dumps({'stop_hook_active': active}).encode()))), \
-                     mock.patch.object(sys, 'argv', ['launcher', '--host', 'codex', '--hook', 'git-unpushed-check']), \
-                     mock.patch.object(sys, 'stdout', output), mock.patch.object(sys, 'stderr', errors):
-                    try:
-                        status = launch.run()
-                    except BaseException as error:
-                        status = ('uncaught', type(error).__name__)
-                self.assertEqual(status, 0)
-                self.assertEqual(json.loads(output.getvalue()), {})
-                self.assertIn('git-unpushed-check', errors.getvalue())
-                self.assertIn('skipped', errors.getvalue())
-                self.assertNotIn('fake private payload', errors.getvalue())
-
     @unittest.skipUnless(os.name == 'nt', 'PowerShell native exit status regression')
     def test_powershell_receives_failure_protocol_for_all_hooks(self):
         shell = shutil.which('pwsh') or shutil.which('powershell')
@@ -202,7 +173,7 @@ class HostProtocolBoundary(unittest.TestCase):
             hooks = [handler['command'].split('--hook ')[1]
                      for groups in manifest['hooks']['hooks'].values()
                      for group in groups for handler in group['hooks']]
-            self.assertEqual(len(hooks), 7)
+            self.assertEqual(len(hooks), 6)
             for hook in hooks:
                 with self.subTest(hook=hook):
                     command = '& '+"'"+sys.executable.replace("'", "''")+"' '"+str(wrapper).replace("'", "''")+"' --host codex --hook "+hook
@@ -210,11 +181,7 @@ class HostProtocolBoundary(unittest.TestCase):
                                             input=b'{}', capture_output=True, timeout=15)
                     output = json.loads(result.stdout) if result.stdout.strip() else {}
                     self.assertEqual(result.returncode, 0)
-                    if hook == 'git-unpushed-check':
-                        self.assertEqual(output, {})
-                        self.assertIn(b'reminder skipped', result.stderr)
-                    else:
-                        self.assertEqual(output.get('hookSpecificOutput', {}).get('permissionDecision'), 'deny')
+                    self.assertEqual(output.get('hookSpecificOutput', {}).get('permissionDecision'), 'deny')
                     self.assertNotIn(b'fake private payload', result.stdout+result.stderr)
 
 
@@ -232,12 +199,10 @@ class ManifestLaunch(unittest.TestCase):
                 for handler in matcher['hooks']:
                     command = handler['command'].replace('${PLUGIN_ROOT}', str(ROOT))
                     with self.subTest(command=command):
-                        data = ({'hook_event_name': 'Stop', 'stop_hook_active': True}
-                                if event == 'Stop' else {
-                                    'hook_event_name': 'PreToolUse',
-                                    'tool_name': 'apply_patch' if matcher['matcher']=='Write|Edit' else 'Bash',
-                                    'tool_input': {'command': '*** Begin Patch\n*** Add File: clean.py\n+x = 1\n*** End Patch'
-                                                   if matcher['matcher']=='Write|Edit' else 'git status --short'}})
+                        data = {'hook_event_name': event,
+                                'tool_name': 'apply_patch' if matcher['matcher']=='Write|Edit' else 'Bash',
+                                'tool_input': {'command': '*** Begin Patch\n*** Add File: clean.py\n+x = 1\n*** End Patch'
+                                               if matcher['matcher']=='Write|Edit' else 'git status --short'}}
                         result = subprocess.run(command, shell=True, input=json.dumps(data).encode(),
                                                 capture_output=True, env=environment, timeout=30)
                         self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))

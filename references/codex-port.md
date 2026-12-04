@@ -6,8 +6,8 @@ Codex command 明確帶 `--host codex`，不可從 stdin 欄位猜宿主。
 ## 啟動與信任
 
 透過官方 `codex plugin marketplace add` 與 `codex plugin add` 安裝，並在新 session
-用 `/hooks` 審查、信任當前 hook 定義。確認來源是 Codex manifest、7 個 handlers 都有
-Codex host 參數；安裝成功不等於 hooks 已執行。hook host 需要 Python、Bash、jq 與 GNU timeout
+用 `/hooks` 審查、信任當前 hook 定義。確認來源是 Codex manifest、6 個 PreToolUse handlers
+都有 Codex host 參數（1.55.0 起沒有 Stop handler）；安裝成功不等於 hooks 已執行。hook host 需要 Python、Bash、jq 與 GNU timeout
 （本機由 Git Bash 提供 Bash/timeout）。
 
 1.44.1 的 manifest 先由 `python scripts/codex_hook_launch.py` 啟動。
@@ -33,18 +33,21 @@ exit 0，並在 stderr 提示 `reminder skipped`。提醒失敗不再要求模�
 不論 stop_hook_active 是 false 或 true，都套用相同處理。六支 PreToolUse 的
 失敗 deny 維持原樣；成功取得的 Stop 提醒仍照原協議續跑一次，內層防迴圈檢查不變。
 
+1.55.0 依使用者 2026-12-04 裁定移除 Stop 提醒（git-unpushed-check）：manifest 只剩
+6 個 PreToolUse handler，adapter 與 launcher 不再有 Stop 專用分支，任何失敗一律輸出
+JSON deny。以上 1.44.x 的 Stop 行為只是沿革。
+
 第一跳仍是宿主的限制：若 python 不在 PATH、只找到 WindowsApps stub，或宿主
 30 秒上限先到，plugin 可能根本未開始執行，自己的程式碼無法保證阻擋。
 本機目前的 python 是真實 Python311；換機器或改 PATH 後，必須從一般 PowerShell、
 未預加 Git Bash 的環境重跑健檢：乾淨指令須放行，無 remote 暫存 repo 的破壞性
 推送輸入須 deny，假金鑰 patch 須 deny，壞 JSON 須 deny。信任狀態正常也不能
 取代這些實際執行檢查。輸出通道失效也無法保證 JSON 決策送達。
-launcher 已啟動且輸出通道可用時，Stop 的失敗只會略過該次提醒。
 
 1.44.0 在 Windows 的一般 PATH 可誤用 System32 的 WSL launcher，無法讀取 Windows
 plugin 路徑，造成 hook 啟動失敗。之前測試 helper 預先把 Git Bash 加到 PATH 前方，
 因此沒有覆蓋此情境；現在 `tests/test_codex_hook_launch.py` 強制 System32 優先，
-直接執行全部 7 個 manifest commands，另有隔離真實 CLI 使用未調整 PATH 的驗證。
+直接執行全部 manifest commands（1.55.0 起 6 個），另有隔離真實 CLI 使用未調整 PATH 的驗證。
 「先前測試通過」不代表 1.44.0 在一般 Windows 啟動環境安全。
 
 本機 0.163.0 實測：`--ignore-user-config` 會略過本次已安裝 hooks，即使另外用
@@ -54,7 +57,7 @@ plugin 路徑，造成 hook 啟動失敗。之前測試 helper 預先把 Git Bas
 
 未信任、停用 hooks/plugin、或 hook interpreter 本身無法啟動，都是宿主層限制；
 plugin 無法替宿主強制執行自己。launcher 已啟動時，內層 wrapper 的非零失敗在
-PreToolUse 會轉為 JSON 阻擋，在 Stop 則略過提醒。adapter 內的依賴、解析、子程序
+PreToolUse 會轉為 JSON 阻擋。adapter 內的依賴、解析、子程序
 錯誤仍依原協議處理，不輸出 ask。
 整次 adapter（含多檔 patch）由 GNU timeout 限制為 24 秒，再留 1 秒強制終止寬限，
 早於宿主的 30 秒取消；缺 timeout 或逾時均回 exit 2，不把逐檔上限誤當總上限。
@@ -123,11 +126,9 @@ shell 寫檔（例如 PowerShell `Set-Content` 或 `>` 重導向）不會觸發 
 legacy scanner 只要輸出 stderr，Codex adapter 就會拒絕該次操作；未來相依工具若新增
 警告訊息，也可能造成可用性影響。這裡刻意維持 fail-closed，不能將警告靜默忽略。
 
-Stop 將 Codex transcript 的已知 cwd 與原生 function_call 的 workdir/cwd 轉成唯讀範圍，
-不將 Codex tool records 假裝成 Claude Write/Edit 寫入授權。無法解析 code-mode JavaScript
-中的任意路徑，該情況只涵蓋已知 cwd；跨工作目錄範圍仍有這個限制。
-Stop 提醒會用 Codex 支援的 decision:block/reason 續一回合，stop_hook_active 時不再形成迴圈。
-本任務「只 commit、不 push」優先於原 guard 的一般推送建議。
+1.55.0 起沒有 Stop 提醒，Codex 端不提供「已 commit 未推送」的檢查；要不要推送由模型依
+repo 規則判斷。1.44.x 的 Stop 轉接（把 transcript 的 cwd 轉成唯讀範圍、以
+decision:block 續一回合）只是沿革，見 1.55.0 之前的 git 歷史。
 
 ## 記憶與全域規則
 

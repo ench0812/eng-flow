@@ -14,7 +14,7 @@ MUTANTS = {
     'ignore-removed': None,
     'file-boundary-removed': ('for _path, content in additions(patch):',
                             'for _path, content in [("all", "\\n".join(c for _, c in additions(patch))) ]:'),
-    'validation-deny-removed': ('else deny(message))', 'else {})'),
+    'validation-deny-removed': ('output = deny(message)', 'output = {}'),
     'total-deadline-removed': ('timeout --kill-after=1s 24s python', 'python'),
     'launcher-main-exceptions-removed': ('except Exception:', 'except (OSError, subprocess.TimeoutExpired):'),
     'launcher-base-exceptions-removed': ('except BaseException:', 'except Exception:'),
@@ -22,8 +22,6 @@ MUTANTS = {
     'launcher-deny-protocol-removed': ('if status != 0:', 'if False:'),
     'launcher-child-output-isolation-removed': ('capture_output=True', 'capture_output=False'),
     'launcher-child-validation-removed': ('if not isinstance(json.loads(result.stdout), dict):', 'if False:'),
-    'launcher-stop-failure-allow-removed': ("sys.stdout.write('{}\\n')",
-        'sys.stdout.write(\'{"decision":"block","reason":"fixture regression"}\\n\')'),
 }
 
 
@@ -61,7 +59,7 @@ def main() -> int:
             path.write_bytes(source.replace(old, new).encode())
             result = suite(root, launcher)
             output = result.stdout + result.stderr
-            count = b'Ran 14 tests' if launcher else b'Ran 15 tests'
+            count = b'Ran 13 tests' if launcher else b'Ran 15 tests'
             completed = count in output and b'FAILED (' in output
             print(f'{label}: exit={result.returncode} completed={completed}', flush=True)
             if result.returncode != 1 or not completed:
@@ -70,7 +68,7 @@ def main() -> int:
     for launcher in (False, True):
         green = suite(ROOT, launcher)
         output = green.stdout + green.stderr
-        count = b'Ran 14 tests' if launcher else b'Ran 15 tests'
+        count = b'Ran 13 tests' if launcher else b'Ran 15 tests'
         completed = count in output and b'OK' in output
         print(f'restored launcher={launcher}: exit={green.returncode} completed={completed}', flush=True)
         if green.returncode != 0 or not completed:

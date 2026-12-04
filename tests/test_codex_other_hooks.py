@@ -32,25 +32,6 @@ class OtherHooks(unittest.TestCase):
                 self.assertEqual(result['hookSpecificOutput']['permissionDecision'], 'deny')
                 self.assertEqual(self.call(hook, {'tool_name': 'Bash', 'tool_input': {'command': 'echo ok'}}), {})
 
-    def test_stop_transcript_and_no_loop(self):
-        with tempfile.TemporaryDirectory(prefix='codex-stop-handler-') as temp:
-            root = Path(temp)
-            repo = root / 'repo'; repo.mkdir()
-            def git(*args):
-                subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
-            git('init'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@example.invalid')
-            (repo / 'sample').write_bytes(b'fixture\n')
-            git('add', 'sample'); git('commit', '-m', 'fixture')
-            transcript = root / 'session.jsonl'
-            transcript.write_bytes(json.dumps({'type': 'session_meta', 'payload': {'cwd': str(repo)}}).encode())
-            data = {'hook_event_name': 'Stop', 'session_id': 'codex-stop-fixture',
-                    'cwd': str(root), 'transcript_path': str(transcript)}
-            env = dict(os.environ, GIT_GUARD_ALLOW_TEMP='1', GIT_GUARD_STAMP_DIR=str(root / 'stamps'))
-            result = self.call('git-unpushed-check', data, env)
-            self.assertEqual(result['decision'], 'block')
-            self.assertIn('[git-guard]', result['reason'])
-            self.assertEqual(self.call('git-unpushed-check', dict(data, stop_hook_active=True), env), {})
-
     def test_missing_dependency_denied(self):
         with tempfile.TemporaryDirectory(prefix='codex-empty-path-') as temp:
             env = dict(os.environ, PATH=temp)

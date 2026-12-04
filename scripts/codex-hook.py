@@ -12,13 +12,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOKS = {
     'iso-scan-bash', 'iso-scan-write', 'no-blind-sleep',
     'no-swallowed-exit-code', 'no-heredoc-backslashes',
-    'no-unbounded-wait', 'git-unpushed-check',
+    'no-unbounded-wait',
 }
 
 
@@ -91,45 +90,6 @@ def legacy(hook: str, data: dict) -> dict:
     return output
 
 
-def stop(data: dict) -> dict:
-    """Adapt Codex transcript cwd records; never infer write authorization.
-
-    Codex tool records are not Claude tool_use objects. Map each known cwd to
-    the existing guard's read-only scope. Conservative classification preserves
-    reminders without falsely granting shared-branch push authorization.
-    """
-    if data.get('stop_hook_active'):
-        return {}
-    paths = {str(data.get('cwd', ''))}
-    transcript = data.get('transcript_path')
-    if transcript:
-        with open(transcript, encoding='utf-8') as stream:
-            for line in stream:
-                record = json.loads(line)
-                payload = record.get('payload', {})
-                if isinstance(payload, dict) and isinstance(payload.get('cwd'), str):
-                    paths.add(payload['cwd'])
-                if isinstance(payload, dict) and payload.get('type') == 'function_call':
-                    try:
-                        args = json.loads(payload.get('arguments', '{}'))
-                    except ValueError:
-                        continue
-                    if isinstance(args, dict):
-                        for key in ('workdir', 'cwd'):
-                            if isinstance(args.get(key), str):
-                                paths.add(args[key])
-    with tempfile.TemporaryDirectory(prefix='eng-flow-codex-stop-') as tmp:
-        converted = Path(tmp) / 'transcript.jsonl'
-        converted.write_bytes(('\n'.join(json.dumps({'cwd': p}, separators=(',', ':'))
-                                       for p in sorted(paths) if p) + '\n').encode())
-        output = legacy('git-unpushed-check', dict(data, transcript_path=str(converted)))
-    context = output.get('hookSpecificOutput', {}).get('additionalContext')
-    if context:
-        return {'decision': 'block', 'reason': context +
-                '\n當前任務的使用者指示優先；使用者指定只 commit、不 push 時只回報未推送狀態。'}
-    return {}
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', required=True, choices=['codex'])
@@ -139,9 +99,7 @@ def main() -> None:
         data = json.loads(sys.stdin.buffer.read().decode('utf-8'))
         if not isinstance(data, dict):
             raise ValueError('hook 輸入不是物件')
-        if args.hook == 'git-unpushed-check':
-            output = stop(data)
-        elif args.hook == 'iso-scan-write':
+        if args.hook == 'iso-scan-write':
             tool_input = data.get('tool_input')
             if not isinstance(tool_input, dict):
                 raise ValueError('缺少 tool_input')
@@ -164,8 +122,7 @@ def main() -> None:
     except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         # Never print payloads: a parser error can contain secret-bearing text.
         message = f'[eng-flow Codex] {args.hook} 未完成檢查（{type(error).__name__}），已阻擋；請修復依賴或輸入格式。'
-        output = ({'decision': 'block', 'reason': message}
-                  if args.hook == 'git-unpushed-check' else deny(message))
+        output = deny(message)
     print(json.dumps(output, ensure_ascii=True))
 
 
