@@ -460,7 +460,11 @@ diff_delta_per_file() {  # $1=上一輪 diff 快照 $2=本輪 diff
 # 第三點是針對 (b) 那種錯誤歸因——它比讀不到本身更危險。
 # v4(2026-10-08): 改送 -c features.memories=false。舊 session 的對話歷史可能已含 Memory 區塊
 # 與讀 ~/.codex/memories 的結果,resume 沿用它就等於旗標沒生效——升版讓 resume 退回 fresh。
-PROMPT_POLICY_VERSION=4
+# v5(2026-12-09): 2026-12-04 夢境實查 codex 0.173.0 的 codex exec,shell 已在 --cd 工作根執行、
+# 相對路徑讀檔成功(只有一例,見全域記憶 codex-shell-cwd-not-workroot)。「cwd【不是】工作根」
+# 的斷言因此改成「不一定是、不要依賴」——宣告與事實不符比不宣告更糟。絕對路徑寫法與失敗歸因
+# 兩段不變: 新舊版本下都正確,而且是 (b) 那種錯誤歸因的防線。
+PROMPT_POLICY_VERSION=5
 
 access_note() {  # $1=工作根絕對路徑
   cat <<EOF
@@ -468,8 +472,9 @@ access_note() {  # $1=工作根絕對路徑
   $1
 
 【路徑寫法 — 先讀完這段再下第一個指令】(2026-09-07 實測寫入,見下方註解)
-你的 shell 目前目錄【不是】上面那個工作根(Windows 上實測是 C:\\)。所以【相對路徑會解析到錯的
-地方】: 'internal/api/foo.go' 會被當成 'C:\\internal\\api\\foo.go' 而找不到。
+你的 shell 目前目錄【不一定】是上面那個工作根(Windows 上曾實測是 C:\\,也觀察過就在工作根;
+兩種都可能遇到)。所以【不要依賴相對路徑】: 目前目錄不對時,
+'internal/api/foo.go' 會被當成 'C:\\internal\\api\\foo.go' 而找不到。
 讀檔一律用【絕對路徑】,把工作根整串接在前面:
   PowerShell : Get-Content -LiteralPath '$1/<相對路徑>'
   POSIX shell: cat '$1/<相對路徑>'
@@ -1140,6 +1145,7 @@ trap 'rm -f "$ERR_FILE" "$RC_FILE" "$JSON_FILE" "$LAST_FILE"' EXIT
 # 實測(四模型六次呼叫、無一例外): codex 的【shell 工具】cwd 是 C:\,--cd 並沒有改變它,
 # 相對路徑一律解析到 C:\ 而失敗。所以相對路徑的問題【不是】這裡修好的,是 access_note v3
 # 在 prompt 層要求絕對路徑才修好的。兩段講的是不同層次,別再把它們混為一談。
+# 【2026-12-09 補註】cwd 現況與 access_note v5 的改動見 PROMPT_POLICY_VERSION=5 上方的註解。
 # 那 --cd 與這次 cd 實際買到什麼(仍然要保留): codex 的 trust/git-repo 判定與相對 pathspec
 # 的解析基準,以及讓 access_note 宣告的路徑與 codex 認定的工作根一致——宣告與事實不符
 # 比不宣告更糟。`codex exec resume` 【沒有】--cd 旗標(實測 --help 只有 --skip-git-repo-check
@@ -1548,7 +1554,7 @@ if [ "$VERIFIED_N" -eq 0 ] && [ "$INFERRED_N" -gt 0 ]; then
   # 錯誤歸因,那個歸因會讓人跑去查沙箱設定,而真正該做的是確認 access_note 的絕對路徑指引。
   if grep -qE '(沙箱|sandbox)[^。]{0,40}(拒絕|denied)|讀取權[限]?被[^。]{0,20}拒絕|沒有[^。]{0,10}(讀取|存取)權' "$OUT_FILE" 2>/dev/null; then
     echo "  註: 回覆裡出現「沙箱拒絕/沒有讀取權」這類宣稱。實測這幾乎都是【相對路徑】造成的" >&2
-    echo "      (codex 的 shell cwd 不是工作根),不是沙箱真的禁止讀取。先確認 access_note 的" >&2
+    echo "      (codex 的 shell cwd 可能不是工作根),不是沙箱真的禁止讀取。先確認 access_note 的" >&2
     echo "      絕對路徑指引有送到(PROMPT_POLICY_VERSION >= 3),再去懷疑沙箱設定。" >&2
   fi
 fi
