@@ -234,6 +234,13 @@ new_tree a14e; printf '\n%s\n%s\n' '```' '| Tier | Model | Effort | How |' >> "$
 fix "tier-authority：fenced code block 漏關 → 報未關閉" 1 '^references/model-routing\.md:10: \[tier-authority\] 未關閉的 fenced code block'
 new_tree a14f; printf '\n%s\n%s\n%s\n%s\n%s\n' '````' '```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '````' >> "$T/references/model-routing.md"
 fix "tier-authority：四反引號的範例裡含三反引號行與表頭 → 放行" 0 '^check-plugin: OK'
+# 縮排四格的反引號行是縮排式程式碼、不是 fence（Codex 第 3 輪）：兩段各自縮排四格的區塊之間夾真正的第二張表，不可被吞掉
+new_tree a14h; printf '\n%s\n\n%s\n%s\n%s\n\n%s\n' '    ```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' '    ```' >> "$T/references/model-routing.md"
+fix "tier-authority：縮排四格的反引號行不開 fence，夾在其間真正的第二張表（第 12 行）仍要抓" 1 '^references/model-routing\.md:12: \[tier-authority\].*第二張'
+check_absent "tier-authority：縮排四格的反引號行不被報成未關閉的 fence" '未關閉的 fenced code block'
+# 縮排三格仍是 fence（CommonMark 允許 0～3 格）
+new_tree a14i; printf '\n%s\n%s\n%s\n%s\n' '   ```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '   ```' >> "$T/references/model-routing.md"
+fix "tier-authority：縮排三格的 fence 仍是 fence，區塊內的同表頭範例放行" 0 '^check-plugin: OK'
 new_tree a13b; printf '\n%s\n%s\n' '| Tier | Cost |' '|---|---|' >> "$T/references/model-routing.md"
 fix "tier-authority：表頭不同的其他表不受影響（放行）" 0 '^check-plugin: OK'
 
