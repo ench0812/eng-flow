@@ -152,7 +152,7 @@ Follow `references/decision-consensus.md`: resolve material choices with Codex f
 - `git diff <BASE_SHA>..HEAD --stat` — empty diff → stop, report to the user, do not dispatch
 
 For automated review, run a reviewer via Workflow `agent()` (or Agent tool directly for a single-file review) using the template at `mao-execute/code-reviewer-prompt.md`:
-- Model & effort: default **B2** (Workflow `agent()`: `opts.agentType` `eng-flow:tier-b2` with the `model` and `effort` the Tier table in `references/model-routing.md` gives; via the Agent tool use `subagent_type:"eng-flow:tier-b2"`, whose frontmatter carries them). High-risk changes (security/auth/data) → **A** (omit `model`, inherits the session model; `effort` per the *Stage routing* table; via the Agent tool: `senior-reviewer`, or pass `effort` explicitly). Same routing as mao-execute; values live only in `references/model-routing.md`
+- Model & effort: default **B2** (Workflow `agent()`: `opts.agentType` `eng-flow:tier-b2` with the `model` and `effort` the Tier table in `references/model-routing.md` gives; via the Agent tool use `subagent_type:"eng-flow:tier-b2"`, whose frontmatter carries them). High-risk changes (security/auth/data) → **A** (omit `model`, inherits the session model; `effort` per the *Stage routing* table; via the Agent tool: `senior-reviewer`, or pass `effort` explicitly). Same routing as mao-execute; values live only in `references/model-routing.md`. Before dispatching a reviewer, read that file's *Tier* table and *Stage routing* table to get the model and effort; if it cannot be read, do not dispatch — report BLOCKED
 - Provide git SHAs (BASE_SHA from the merge-base above, and HEAD)
 - Include task/plan requirements
 - List changed files

@@ -42,7 +42,7 @@ All tasks done → final integration review: run the FULL test suite first
                  integration on it.
 ```
 
-Model + effort routing: **`references/model-routing.md` is the single source** — its *Tier* table gives each tier's model and effort and how to dispatch it, and its *Stage routing* table says which tier a stage takes (and which effort an A-tier stage takes). This skill does not restate those values. Model and effort are chosen as a pair and always written explicitly.
+Model + effort routing: **`references/model-routing.md` is the single source** — its *Tier* table gives each tier's model and effort and how to dispatch it, and its *Stage routing* table says which tier a stage takes (and which effort an A-tier stage takes). This skill does not restate those values. Model and effort are chosen as a pair and always written explicitly. **Before dispatching any stage, read both tables in that file to get the model and effort; if it cannot be read, do not dispatch — report BLOCKED.**
 
 | Stage | Tier |
 |-------|------|

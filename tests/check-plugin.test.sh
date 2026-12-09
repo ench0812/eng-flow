@@ -114,7 +114,7 @@ EOF
 | **B1** | Sonnet | `xhigh` | `agentType:'eng-flow:tier-b1'` + `model:"sonnet"` + `effort:'xhigh'` |
 | **B2** | sonnet | `Medium` |`agentType:'eng-flow:tier-b2'` + `model:"sonnet"` + `effort:'medium'` |
 | **C** | haiku（Haiku 5.5） | low | `agentType:'eng-flow:tier-c'` + `model:"haiku"` + `effort:'low'` |
-| **D** | fable（目前解析為 `claude-fable-5-2`） | `high` | Agent tool：`subagent_type:"eng-flow:tier-d"` |
+| **D** | fable（目前解析為 `claude-fable-5-2`） | `high` | Agent tool：`subagent_type:"eng-flow:tier-d"`；仲裁用 `subagent_type:"eng-flow:tier-d-arbiter"` |
 EOF
   printf '# fx\n\nSee `scripts/foo.sh`.\n' > "$d/README.md"
   printf '#!/bin/sh\n' > "$d/scripts/foo.sh"
@@ -199,6 +199,37 @@ new_tree a7; sed -i 's/^model: haiku$/model: sonnet/' "$T/agents/tier-c.md"
 fix "tier-authority：frontmatter 的 model 與 Tier 表 C 列不符" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表 C 列的 model 是「haiku」.*「sonnet」'
 new_tree a8; sed -i '/^| \*\*B2\*\* /d' "$T/references/model-routing.md"; printf '%s\n' '| **B2** | sonnet | `Medium` | moved |' >> "$T/references/model-routing.md"
 fix "tier-authority：列的順序不影響（B2 列搬到表尾仍通過）" 0 '^check-plugin: OK'
+# 分隔列：沒有分隔列的「表」在 Markdown 不會渲染成表；欄數與表頭不同代表欄位對不上，後面的列也不可信
+new_tree a9; sed -i '/^|---|---|---|---|$/d' "$T/references/model-routing.md"
+fix "tier-authority：Tier 表缺分隔列" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*分隔列'
+new_tree a10; sed -i 's/^|---|---|---|---|$/|---|---|---|/' "$T/references/model-routing.md"
+fix "tier-authority：分隔列欄數（3）與表頭（4）不同" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*分隔列.*3.*4'
+new_tree a10b; sed -i 's/^|---|---|---|---|$/| nope | x | y | z |/' "$T/references/model-routing.md"
+fix "tier-authority：分隔列的位置是一般內容列（欄數相同但不是分隔列）" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*分隔列'
+# 列標籤正規化：粗體、純文字、反引號的 B1 都是同一個 tier；重複就失敗（舊版只認 **B1**，純文字列會被當成「缺列」）
+new_tree a11; sed -i 's/^| \*\*B1\*\* |/| B1 |/; s/^| \*\*C\*\* |/| `C` |/' "$T/references/model-routing.md"
+fix "tier-authority：純文字 B1 與反引號 C 標籤視為同一 tier（放行）" 0 '^check-plugin: OK'
+new_tree a11b; sed -i 's/^| \*\*B1\*\* |/| B1 |/; s/^| B1 | Sonnet | `xhigh` |/| B1 | Sonnet | `high` |/' "$T/references/model-routing.md"
+fix "tier-authority：純文字 B1 列的 effort 不符也要抓" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表 B1 列的 effort 是「high」'
+new_tree a12; printf '%s\n' '| B1 | Sonnet | `xhigh` | dup |' >> "$T/references/model-routing.md"
+fix "tier-authority：粗體 B1 與純文字 B1 重複 → 拒絕" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表有兩列 B1'
+new_tree a12b; printf '%s\n' '| `b1` | Sonnet | `xhigh` | dup |' >> "$T/references/model-routing.md"
+fix "tier-authority：反引號小寫 b1 也算同一個標籤（重複）" 1 '\[tier-authority\] Tier 表有兩列 `b1`'
+# 第二張同表頭的表：第一張以外的表不會被讀到，等於權威有兩份
+new_tree a13; printf '\n%s\n%s\n%s\n' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' >> "$T/references/model-routing.md"
+fix "tier-authority：出現第二張同表頭的表 → 拒絕" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*第二張'
+new_tree a13b; printf '\n%s\n%s\n' '| Tier | Cost |' '|---|---|' >> "$T/references/model-routing.md"
+fix "tier-authority：表頭不同的其他表不受影響（放行）" 0 '^check-plugin: OK'
+
+# tier-desc 補強：不分大小寫、任意空白（含無空白）、反引號。基底的 description 沒有括號，已由「基底通過」證明「不寫就放行」
+new_tree t2d; sed -i 's/ tier。測試用/ tier（Haiku + effort Medium）。測試用/' "$T/agents/tier-c.md"
+fix "tier-desc：大小寫不同的複述（Haiku + effort Medium）也拒絕" 1 '^agents/tier-c\.md:3: \[tier-desc\].*haiku \+ effort medium'
+new_tree t2e; sed -i 's/ tier。測試用/ tier（`haiku`  +   effort   `low` ）。測試用/' "$T/agents/tier-c.md"
+fix "tier-desc：反引號與多重空白的複述也拒絕" 1 '^agents/tier-c\.md:3: \[tier-desc\].*haiku \+ effort low'
+new_tree t2f; sed -i 's/ tier。測試用/ tier(HAIKU+EFFORT LOW)。測試用/' "$T/agents/tier-c.md"
+fix "tier-desc：全大寫、加號兩側無空白的複述也拒絕" 1 '^agents/tier-c\.md:3: \[tier-desc\].*haiku \+ effort low'
+new_tree t2g; sed -i 's/ tier。測試用/ tier（見 model 與 effort 的對照表 + effort 說明）。測試用/' "$T/agents/tier-c.md"
+fix "tier-desc：括號裡有 + 與 effort 字樣但不是 model + effort 配對 → 放行（不誤報）" 0 '^check-plugin: OK'
 
 new_tree t3; sed -i "s/effort:'xhigh'/effort:'medium'/" "$T/skills/demo/SKILL.md"
 fix "tier-line：+ 相連寫法的 effort 不符" 1 '^skills/demo/SKILL\.md:2: \[tier-line\].*tier-b1.*effort.*medium'
@@ -210,6 +241,28 @@ new_tree t3d; printf '%s\n' "Both: \`agentType:'eng-flow:tier-b1'\` + \`agentTyp
 fix "tier-line：同一組寫法混了兩個 tier" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-line\].*混了多個 tier'
 new_tree t3e; printf '%s\n' "- 範例 agentType:'eng-flow:tier-b1', model:'haiku'" >> "$T/agents/tier-b1.md"
 fix "tier-line：agents/ 底下的檔案也要掃" 1 '^agents/tier-b1\.md:[0-9]+: \[tier-line\]'
+# 表格列的 tier 與該列引用的 agentType／subagent_type 要同一層：B1 列的範例整組換成 B2 時，
+# 上面那組「model／effort 對得上 tier」的檢查看起來是自洽的（整組都是 B2 的值），只有列首格能抓到。
+# 基底的 D 列同時引用 tier-d 與 tier-d-arbiter（同屬 D 列），必須通過。
+new_tree l1; sed -i "5s/tier-b1/tier-b2/; 5s/xhigh'/medium'/" "$T/references/model-routing.md"
+fix "tier-line：B1 列的 How 整組換成 B2（組內自洽）→ 拒絕" 1 '^references/model-routing\.md:5: \[tier-line\].*表格列 \*\*B1\*\*.*tier-b2'
+check_absent "tier-line：整組換掉時 tier-table 沒有報（只有新規則有鑑別力）" '\[tier-table\]'
+new_tree l2; sed -i "5s/agentType:'eng-flow:tier-b1'/agentType:'eng-flow:tier-c'/" "$T/references/model-routing.md"
+fix "tier-line：只換 agentType（model／effort 還是 B1 的）→ 拒絕" 1 '^references/model-routing\.md:5: \[tier-line\].*表格列 \*\*B1\*\*.*tier-c'
+# 列標籤正規化要和 tier-authority 一致：純文字或反引號的標籤列同樣要被 tier-line／tier-table 檢查（審查發現：舊實作只認粗體，改成純文字就繞過）
+new_tree l1p; sed -i "5s/^| \*\*B1\*\* |/| B1 |/; 5s/tier-b1/tier-b2/; 5s/xhigh'/medium'/" "$T/references/model-routing.md"
+fix "tier-line：純文字 B1 列的 How 整組換成 B2 → 拒絕" 1 '^references/model-routing\.md:5: \[tier-line\].*表格列 B1 屬 B1 層.*tier-b2'
+new_tree l1q; sed -i "5s/^| \*\*B1\*\* |/| \`b1\` |/; 5s/tier-b1/tier-b2/; 5s/xhigh'/medium'/" "$T/references/model-routing.md"
+fix "tier-line：反引號小寫 b1 列的 How 整組換成 B2 → 拒絕" 1 '^references/model-routing\.md:5: \[tier-line\].*表格列 `b1` 屬 B1 層.*tier-b2'
+new_tree l1r; sed -i 's/^| \*\*C\*\* | haiku（Haiku 5.5） | low |/| C | sonnet | low |/' "$T/references/model-routing.md"
+fix "tier-table：純文字 C 列的 model 欄不符 → 拒絕" 1 '^references/model-routing\.md:7: \[tier-table\].*表格列 C 的 model 欄是「sonnet」'
+new_tree l1s; sed -i "5s/tier-b1/tier-c/g" "$T/references/model-routing.md"; sed -i '5s/ |$/ ; subagent_type:"eng-flow:tier-c" |/' "$T/references/model-routing.md"
+fix "tier-line：同一列多個錯誤引用只報一次" 1 '^references/model-routing\.md:5: \[tier-line\].*表格列 \*\*B1\*\*.*tier-c'
+if [ "$(printf '%s\n' "$OUT" | grep -c '表格列 \*\*B1\*\* 屬 B1 層')" = 1 ]; then ok; else ng "tier-line：同一列的兩處錯誤引用只印一行" "實得：$(printf '%s' "$OUT" | grep -c '表格列 \*\*B1\*\* 屬 B1 層') 行"; fi
+new_tree l3; sed -i 's/^| \*\*D\*\* \(.*\)eng-flow:tier-d-arbiter"/| **D** \1eng-flow:tier-c"/' "$T/references/model-routing.md"
+fix "tier-line：D 列引用 tier-c → 拒絕" 1 '^references/model-routing\.md:8: \[tier-line\].*表格列 \*\*D\*\*.*tier-c'
+new_tree l4; sed -i "6s/tier-b2/tier-b1/g; 6s/medium'/xhigh'/" "$T/references/model-routing.md"
+fix "tier-line：B2 列（標籤在反覆換的另一側）整組換成 B1 → 拒絕" 1 '^references/model-routing\.md:6: \[tier-line\].*表格列 \*\*B2\*\*.*tier-b1'
 
 new_tree t4; sed -i 's/| `xhigh` |/| `high` |/' "$T/references/model-routing.md"
 fix "tier-table：B1 列的 effort 欄不符" 1 '^references/model-routing\.md:5: \[tier-table\].*effort'
@@ -224,6 +277,13 @@ check_absent "tier-table：大寫的 SONNET 不被誤報成 model 不符" 'B1.*m
 # D 列的標籤由 agents/tier-d.md 檔名推得（不是寫死的 B1/B2/C 清單）；effort 寫成 medium（Fable 5.2 的 Claude Code 預設）要擋
 new_tree t4e; sed -i 's/| fable（目前解析為 `claude-fable-5-2`） | `high` |/| fable（目前解析為 `claude-fable-5-2`） | `medium` |/' "$T/references/model-routing.md"
 fix "tier-table：D 列的 effort 欄不符" 1 '^references/model-routing\.md:8: \[tier-table\].*D.*effort 欄是「medium」'
+
+# 長名稱不可被截斷：tier-d-arbiter-typo 若被讀成 tier-d，拼錯的引用會通過 tier-unknown 與表格列歸屬檢查（Codex R1，2026-12-09）。
+# 基底的 D 列有正確的 tier-d-arbiter，必須通過；這兩條分別在表格列與散文裡拼錯。
+new_tree u1; sed -i 's/eng-flow:tier-d-arbiter"/eng-flow:tier-d-arbiter-typo"/' "$T/references/model-routing.md"
+fix "tier-unknown：D 列的仲裁引用拼成 tier-d-arbiter-typo（保留 tier-d 前綴）→ 拒絕" 1 '^references/model-routing\.md:8: \[tier-unknown\].*tier-d-arbiter-typo'
+new_tree u2; printf '%s\n' "Typo: \`subagent_type:\"eng-flow:tier-b1-extra\"\`" >> "$T/skills/demo/SKILL.md"
+fix "tier-unknown：散文裡 tier-b1-extra（保留 tier-b1 前綴）→ 拒絕" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-b1-extra'
 
 new_tree t5; printf '%s\n' "Stale: \`agentType:'eng-flow:tier-z'\`" >> "$T/skills/demo/SKILL.md"
 fix "tier-unknown：引用不存在的 tier agent" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-z'

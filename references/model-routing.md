@@ -128,6 +128,8 @@ Fable 5.2 的 input／output 單價是 Opus 的 2 倍（5.1 是 2.5 倍），cac
 | 安全／認證／授權／資料完整性相關的 spec-review／code-review | A | `high` |
 | 大型系統架構設計（設計本身是交付物，少見） | A | `xhigh` |
 
+**安全優先於 B、C 列**（擁有者 2026-12-09 裁定，項目 399）：任何安全相關的 stage，包含機械掃描與設定變更，即使同時符合 B 或 C 的列，一律走 A，不降到 B 或 C；其中安全類 review 用 `high`（見上表安全審查列）。
+
 一個 stage 同時符合 A 層多列時取最高 effort（例如高不確定性的跨模組重構用 `high`，安全審查用 `high`）；Workflow 與 Agent tool fallback 同一規則。`max` 不是任何列的預設，只由使用者在單次派工指定。
 
 ## Rules

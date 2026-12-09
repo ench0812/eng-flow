@@ -32,11 +32,17 @@
 #      (tier-authority)   references/model-routing.md 的 Tier 表缺某個 tier 的列（tier-d-arbiter 對應 D 列）、
 #                         同一個 tier 有兩列，或該列的 model／effort 與 frontmatter 不同。
 #                         tier-table 只檢查「有寫出來的列」，缺一列照樣通過；這條補上「一定要有」。
-#      (tier-desc)        description 不得再寫「（haiku + effort xhigh）」這類 model + effort 配對：
+#                         表格結構也要成立：表頭下一行是欄數相同的分隔列；列標籤粗體、反引號或純文字
+#                         的 B1 都算同一個 tier（重複就失敗）；出現第二張同表頭的表就失敗（只讀第一張，
+#                         第二張不會被核對）。
+#      (tier-desc)        description 不得再寫「（<model> + effort <effort>）」這類 model + effort 配對
+#                         （不分大小寫，空白與反引號不拘）：
 #                         數值只放在 frontmatter 與 Tier 表，description 只寫 tier 名稱與用途
 #      (tier-line)        skills/ references/ agents/ 裡，同一組寫法（以 + 或 , 相連的
-#                         eng-flow:tier-X / model:V / effort:V，順序不限）的值與該 tier 不符
-#      (tier-table)       表格列首格為 tier 標籤（**B1**／**B2**／**C**／**D**，由 agents/tier-*.md 檔名推得）時，
+#                         eng-flow:tier-X / model:V / effort:V，順序不限）的值與該 tier 不符；
+#                         表格列首格是 tier 標籤時，該列引用的 eng-flow:tier-X 也必須屬於同一列的 tier
+#                         （整組範例換成別的 tier 時組內仍自洽，要靠列首格才抓得到）
+#      (tier-table)       表格列首格為 tier 標籤（B1／B2／C／D，由 agents/tier-*.md 檔名推得；粗體、反引號、純文字皆可）時，
 #                         第 2、3 格要等於該 tier 的 model、effort
 #      (tier-unknown)     引用了不存在的 eng-flow:tier-X
 #   2. 派工寫法 lint（skills/ references/ agents/）：
@@ -332,24 +338,32 @@ infm && /^model:/ && !ml { v = $0; sub(/^model:[ ]*/, "", v); gsub(/["' ]/, "", 
 infm && /^effort:/ && !el { v = $0; sub(/^effort:[ ]*/, "", v); gsub(/["' ]/, "", v); effort = v; el = FNR }
 infm && /^description:/ && !dl {
   dl = FNR
-  # 括號可能是全形（　）或半形；用 alternation 而不是 bracket，byte 模式下才不會把三個 byte 當成三個字元
-  if (match($0, /(（|[(])[a-z0-9.-]+ [+] effort [a-z]+(）|[)])/)) {
-    s = substr($0, RSTART, RLENGTH)
+  # 比對前先轉小寫，空白（含無空白、tab）與反引號都允許，所以大小寫不同、`<model>`+effort `<effort>` 這類寫法同樣會被抓；
+  # model 允許一個附加詞（如版本號）。括號可能是全形（　）或半形；用 alternation 而不是 bracket，byte 模式下才不會把三個 byte 當成三個字元
+  d = tolower($0)
+  if (match(d, /(（|[(])[[:space:]`]*[a-z0-9.-]+([[:space:]`]+[a-z0-9.-]+)?[[:space:]`]*[+][[:space:]`]*effort[[:space:]`]+[a-z]+[[:space:]`]*(）|[)])/)) {
+    s = substr(d, RSTART, RLENGTH)
     sub(/^(（|[(])/, "", s); sub(/(）|[)])$/, "", s)
-    split(s, p, " [+] effort ")
-    dmodel = p[1]; deffort = p[2]
+    i = index(s, "+")
+    dmodel = substr(s, 1, i - 1)
+    deffort = substr(s, i + 1)
+    sub(/^[[:space:]`]*effort/, "", deffort)
+    gsub(/[[:space:]`]+/, " ", dmodel); sub(/^ /, "", dmodel); sub(/ $/, "", dmodel)
+    gsub(/[[:space:]`]+/, "", deffort)
   }
 }
 END { printf "%s|%d|%s|%d|%d|%s|%s\n", model, ml, effort, el, dl, dmodel, deffort }
 AWK
 
 # 規則 1（tier-line／tier-table／tier-unknown）與規則 2（dispatch-*）。
-# 變數：TIERS="tier-b1:sonnet:high;tier-b2:haiku:xhigh;tier-c:haiku:medium;tier-d:fable:high;..."（格式範例，
-# 實際值由 agents/tier-*.md frontmatter 即時組出，不要把這行當成現況）  MARK=放行標記
+# 變數：TIERS="tier-b1:<model>:<effort>;tier-b2:<model>:<effort>;..."（格式範例，
+# 實際值由 agents/tier-*.md frontmatter 即時組出）  MARK=放行標記
 IFS= read -r -d '' AWK_DOCSCAN <<'AWK' || true
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 function firstword(s) { if (match(s, /[a-z][a-z0-9]*/)) return substr(s, RSTART, RLENGTH); return "" }
 function bad(rule, msg) { printf "%s:%d: [%s] %s\n", FILENAME, FNR, rule, msg }
+# tier 名稱 → 所屬列標籤：去掉 tier- 前綴、取第一個 - 之前、轉大寫（tier-b1→B1，tier-d-arbiter→D）
+function famlabel(name,   t) { t = toupper(substr(name, 6)); sub(/-.*/, "", t); return t }
 function valof(t,   v) {
   v = t
   sub(/^[a-zA-Z_]+["'`]?[ ]*[:=][ ]*["'`]?/, "", v)        # 鍵名後可能跟一個引號（JSON："model": "sonnet"）
@@ -384,8 +398,9 @@ BEGIN {
   }
   # 鍵名後面都允許跟一個引號（[\"'`]?）：JSON 寫法 {"subagent_type": "tier-b1", "model": "sonnet"} 的鍵是帶引號的，
   # 少了這個，整段 lint 對 JSON 形式的派工範例完全沒有反應（掃描不到和通過外表一樣）
+  # tier 名稱要讀完整（含 tier-d-arbiter 這種多段名）：只取第一段會把 tier-d-arbiter-typo 讀成 tier-d，拼錯的引用就逃過 tier-unknown 與表格列歸屬檢查
   keyt = "((agentType|subagent_type)[\"'`]?[ ]*[:=][ ]*[\"'`]?)?"
-  tokre = "(" keyt "eng-flow:tier-[a-z0-9]+|model[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+|effort[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+)"
+  tokre = "(" keyt "eng-flow:tier-[a-z0-9]+(-[a-z0-9]+)*|model[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+|effort[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+)"
   gapre = "^[ `'\"+,{}()]*$"                            # 同一組寫法的 token 之間只允許這些字元
   prefre = "(subagent_type|agentType)[\"'`]?[ ]*[:=]?[ ]*[\"'`]?(" names ")([^a-z0-9-]|$)"
 }
@@ -425,12 +440,13 @@ BEGIN {
     k = j + 1
   }
 
-  # 規則 1：表格列首格為 **B1**／**B2**／**C** 時，第 2、3 格是 model、effort
+  # 規則 1：表格列首格為 tier 標籤（**B1**、`B1`、B1 皆可）時，第 2、3 格是 model、effort
   if (line ~ /^[ ]*[|]/) {
     nc = split(line, c, "|")
     lab = trim(c[2])
-    if (lab ~ /^[*][*][A-Za-z0-9]+[*][*]$/) {
-      L = toupper(substr(lab, 3, length(lab) - 4))
+    L = lab; gsub(/[*`]/, "", L); L = trim(L)          # 與 tier-authority 同一套正規化：粗體、反引號、純文字的 B1 都算同一個標籤
+    if (L ~ /^[A-Za-z0-9]+$/) {
+      L = toupper(L)
       if (L in bylabel) {
         tn = bylabel[L]
         # 先轉小寫再取第一個字：firstword 的字元類只收小寫，「Sonnet」會被讀成「onnet」而誤報
@@ -439,6 +455,13 @@ BEGIN {
           bad("tier-table", "表格列 " lab " 的 model 欄是「" mw "」，agents/" tn ".md frontmatter 是「" tmodel[tn] "」")
         if (ew != teffort[tn])
           bad("tier-table", "表格列 " lab " 的 effort 欄是「" ew "」，agents/" tn ".md frontmatter 是「" teffort[tn] "」")
+        # 該列引用的 eng-flow:tier-X 必須屬於同一列的 tier（tier-d-arbiter 屬 D 列）。整組寫法換成別的 tier 時，
+        # 上面「run 內 model／effort 對得上 tier」的檢查看起來是自洽的，只有列首格能證明這一列寫的是哪一層。
+        for (i = 1; i <= nt; i++)
+          if (tt[i] == "T" && (tv[i] in tmodel) && famlabel(tv[i]) != L) {
+            bad("tier-line", "表格列 " lab " 屬 " L " 層，卻引用 eng-flow:" tv[i] "（屬 " famlabel(tv[i]) " 層）；整組範例換成別的 tier 時 model／effort 仍會自洽，只有列首格能抓到")
+            break                                        # 一列只報一次，不為同一列的每個引用各印一行
+          }
       }
     }
   }
@@ -460,13 +483,21 @@ BEGIN {
 AWK
 
 # 規則 1（tier-authority）：references/model-routing.md 的 Tier 表是 tier 檔位的文字權威。
-# 變數：TIERS="tier-b1:sonnet:high;..."（同上）。tier 名稱 → 列標籤：去掉 tier- 前綴、取第一個 - 之前、轉大寫
+# 變數：TIERS="tier-b1:<model>:<effort>;..."（同上）。tier 名稱 → 列標籤：去掉 tier- 前綴、取第一個 - 之前、轉大寫
 # （tier-b1→B1，tier-d-arbiter→D：仲裁與起草同屬 D 列）。逐檔比對、不以標籤當 key 覆蓋，所以兩個 D 檔各自核對。
 # 只讀第一張表頭為「| Tier | Model | Effort |」的表，到第一個非表格行為止。
 IFS= read -r -d '' AWK_AUTH <<'AWK' || true
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 function firstword(s) { if (match(s, /[a-z][a-z0-9]*/)) return substr(s, RSTART, RLENGTH); return "" }
 function bad(msg, ln) { printf "%s:%d: [tier-authority] %s\n", FILENAME, ln, msg }
+# 表格列的欄數（去掉頭尾的 |）；分隔列的每一格都只由 - 與選擇性的 : 組成
+function ncells(s,   t) { t = s; sub(/^[ \t]*[|]/, "", t); sub(/[|][ \t]*$/, "", t); return split(t, tmpc, "|") }
+function issep(s,   t, n, k) {
+  t = s; sub(/^[ \t]*[|]/, "", t); sub(/[|][ \t]*$/, "", t)
+  n = split(t, tmpc, "|")
+  for (k = 1; k <= n; k++) if (trim(tmpc[k]) !~ /^:?-+:?$/) return 0
+  return 1
+}
 BEGIN {
   nn = split(TIERS, tl, ";")
   for (i = 1; i <= nn; i++) {
@@ -475,20 +506,34 @@ BEGIN {
     lab = toupper(substr(f[1], 6)); sub(/-.*/, "", lab)
     labof[f[1]] = lab
   }
-  state = 0; hdr = 1
+  state = 0; hdr = 1; sepwait = 0
 }
 {
   line = $0; sub(/\r$/, "", line)
-  if (state == 0) {
-    if (line ~ /^[ ]*[|][ ]*Tier[ ]*[|][ ]*Model[ ]*[|][ ]*Effort[ ]*[|]/) { state = 1; hdr = FNR }
+  if (line ~ /^[ ]*[|][ ]*Tier[ ]*[|][ ]*Model[ ]*[|][ ]*Effort[ ]*[|]/) {
+    if (state == 0) { state = 1; hdr = FNR; hn = ncells(line); sepwait = 1 }
+    else bad("出現第二張同表頭的表（第 " hdr " 行已有一張）：只讀第一張，第二張不會被核對，唯一權威不能有兩份", FNR)
     next
   }
+  if (state == 0) next
   if (state == 1) {
-    if (line !~ /^[ ]*[|]/) { state = 2; next }
+    if (line !~ /^[ ]*[|]/) {
+      if (sepwait) bad("Tier 表缺少分隔列（表頭下一行必須是 |---|…| 形式）", FNR)
+      sepwait = 0; state = 2; next
+    }
+    if (sepwait) {
+      sepwait = 0
+      if (issep(line)) {
+        if (ncells(line) != hn) bad("Tier 表分隔列有 " ncells(line) " 欄，表頭有 " hn " 欄；欄數對不上，後面的列不可信", FNR)
+        next
+      }
+      bad("Tier 表缺少分隔列（表頭下一行必須是 |---|…| 形式）", FNR)
+    }
     split(line, c, "|")
     lab = trim(c[2])
-    if (lab ~ /^[*][*][A-Za-z0-9]+[*][*]$/) {
-      L = toupper(substr(lab, 3, length(lab) - 4))
+    L = lab; gsub(/[*`]/, "", L); L = trim(L)          # 粗體、反引號或純文字的 B1 都算同一個標籤
+    if (L ~ /^[A-Za-z0-9]+$/) {
+      L = toupper(L)
       cnt[L]++
       if (cnt[L] == 1) { rl[L] = FNR; rm[L] = firstword(tolower(c[3])); re[L] = firstword(tolower(c[4])) }
       else bad("Tier 表有兩列 " lab "，唯一權威不能有兩個答案", FNR)
@@ -497,6 +542,7 @@ BEGIN {
 }
 END {
   if (state == 0) { bad("找不到 Tier 表（表頭需為「| Tier | Model | Effort |」）；沒有權威就無法核對 agents/tier-*.md", 1); exit }
+  if (sepwait) bad("Tier 表缺少分隔列（表頭之後沒有任何內容）", hdr)
   for (i = 1; i <= nn; i++) {
     t = names[i]; L = labof[t]
     if (!(L in cnt)) { bad("Tier 表缺少 " L " 列，但 agents/" t ".md 存在（" t " 對應 " L " 列）", hdr); continue }
