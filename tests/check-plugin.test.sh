@@ -241,6 +241,9 @@ check_absent "tier-authority：縮排四格的反引號行不被報成未關閉�
 # 縮排三格仍是 fence（CommonMark 允許 0～3 格）
 new_tree a14i; printf '\n%s\n%s\n%s\n%s\n' '   ```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '   ```' >> "$T/references/model-routing.md"
 fix "tier-authority：縮排三格的 fence 仍是 fence，區塊內的同表頭範例放行" 0 '^check-plugin: OK'
+# 開在 0 縮排、其後縮排四格的 ``` 行不是關閉（關閉的縮排限制也要生效）：區塊維持開著，結束時報未關閉
+new_tree a14j; printf '\n%s\n%s\n%s\n%s\n' '```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '    ```' >> "$T/references/model-routing.md"
+fix "tier-authority：縮排四格的行不關閉 fence → 報未關閉" 1 '^references/model-routing\.md:10: \[tier-authority\] 未關閉的 fenced code block'
 new_tree a13b; printf '\n%s\n%s\n' '| Tier | Cost |' '|---|---|' >> "$T/references/model-routing.md"
 fix "tier-authority：表頭不同的其他表不受影響（放行）" 0 '^check-plugin: OK'
 
