@@ -1,6 +1,6 @@
 ---
 name: tier-d-arbiter
-description: eng-flow D tier 仲裁（fable + effort high）。原本要交使用者的決定，先由 Fable 盡量接手：Claude 主線與 codex 的技術分歧（含 codex 沒問成），以及有使用者判例可循的需求／意圖題。不可逆、正式環境、授權或範圍擴大、安全鐵律與 codex 裁定停下不在此列。Agent tool 用 subagent_type "eng-flow:tier-d-arbiter" 派；唯讀（只留讀檔與搜尋工具），不再往下派 subagent（流程見 references/decision-consensus.md）。
+description: eng-flow D tier 仲裁（與 tier-d 同為 D 列，model 與 effort 以 references/model-routing.md 的 Tier 表為準）。原本要交使用者的決定，先由 Fable 盡量接手：Claude 主線與 codex 的技術分歧（含 codex 沒問成），以及有使用者判例可循的需求／意圖題。不可逆、正式環境、授權或範圍擴大、安全鐵律與 codex 裁定停下不在此列。Agent tool 用 subagent_type "eng-flow:tier-d-arbiter" 派；唯讀（只留讀檔與搜尋工具），不再往下派 subagent（流程見 references/decision-consensus.md）。
 model: fable
 effort: high
 tools: Read, Grep, Glob

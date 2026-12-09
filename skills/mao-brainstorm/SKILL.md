@@ -49,7 +49,7 @@ Agent(subagent_type: "eng-flow:tier-d",
 
 **你（Opus）接手**：先自己審一遍（不是照抄——它沒參與 Clarify 的對話，可能誤解了某個約束），再進第 3 步向使用者呈現。第 4、5 步的成文與逐節確認由你做，第 6 步的 codex 共議是你與 codex 兩方，**起草的 Fable 不參與後續任何一輪**，也不看 codex 的回覆。（共議結束仍有分歧時的 Fable 仲裁是另一個獨立派工，見 `references/decision-consensus.md`。）
 
-**派工一律走 `eng-flow:tier-d`**，不要寫 `general-purpose` 加 `model` 的裸寫法：依 Claude Code 文件，subagent 跑在和主線不同的模型時，session 選的 effort 不套用，裸寫很可能落到 Fable 5.2 在 Claude Code 的預設 `medium`；tier-d 的 frontmatter 固定 `high`，並拿掉 Agent tool，讓它無法再派 subagent。
+**派工一律走 `eng-flow:tier-d`**，不要寫 `general-purpose` 加 `model` 的裸寫法：依 Claude Code 文件，subagent 跑在和主線不同的模型時，session 選的 effort 不套用，裸寫很可能落到 Fable 5.2 在 Claude Code 的預設 `medium`；tier-d 的 frontmatter 釘住檔位（數值見 `references/model-routing.md` 的 Tier 表），並拿掉 Agent tool，讓它無法再派 subagent。
 
 **Fable 不可用或被換掉時**（詳見 `references/model-routing.md`）：ZDR 組織會回 400；題材涉及資安或生物時，安全分類器可能讓 subagent **靜默**改跑 Opus 4.8／Opus 5，主線不會看到提示。前者直接由你自己走第 3 步；後者在交付時註明「Fable 起草可能經過 fallback」，需要確認時看該 subagent transcript 的 `model` 欄位。兩種情況都講一句「本次未經 Fable 起草」或實際用到的模型——這是加速器不是必要條件。
 

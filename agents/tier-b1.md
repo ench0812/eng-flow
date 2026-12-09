@@ -1,6 +1,6 @@
 ---
 name: tier-b1
-description: eng-flow B1 tier（sonnet + effort high）。執行層首選工程師：複雜商業邏輯、演算法、跨模組互動、狀態機、並行／交易邏輯——解法要自己想出來的 implement stage。Agent tool 用 subagent_type "eng-flow:tier-b1" 派；Workflow agent() 用 agentType:'eng-flow:tier-b1' 並同時明寫 model + effort（見 references/model-routing.md）。
+description: eng-flow B1 tier（model 與 effort 以 references/model-routing.md 的 Tier 表為準）。執行層首選工程師：複雜商業邏輯、演算法、跨模組互動、狀態機、並行／交易邏輯——解法要自己想出來的 implement stage。Agent tool 用 subagent_type "eng-flow:tier-b1" 派；Workflow agent() 用 agentType:'eng-flow:tier-b1' 並同時明寫 model + effort（見 references/model-routing.md）。
 model: sonnet
 effort: high
 autoCompactWindow: 300000

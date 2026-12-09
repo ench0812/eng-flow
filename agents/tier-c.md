@@ -1,6 +1,6 @@
 ---
 name: tier-c
-description: eng-flow C tier（haiku + effort medium）。文件摘要、純文件整理、機械掃描、log 歸納與格式轉換這類機械高量、不需要設計判斷、不改變程式行為的工作。規格明確但會改變行為的樣板、config、migration，以及簡單程式修改與單元測試走 B2（haiku xhigh），不走 C；C 遇到需要判斷「怎樣才對」或會動到行為的步驟就回報 blocked。裸寫 model 時檔位不受 tier 控制（繼承 session 或落到 Haiku 的預設 medium），所以 C 一律用 subagent_type "eng-flow:tier-c" 派；Workflow agent() 用 agentType:'eng-flow:tier-c' 並同時明寫 model + effort（見 references/model-routing.md）。
+description: eng-flow C tier（model 與 effort 以 references/model-routing.md 的 Tier 表為準）。文件摘要、純文件整理、機械掃描、log 歸納與格式轉換這類機械高量、不需要設計判斷、不改變程式行為的工作。規格明確但會改變行為的樣板、config、migration，以及簡單程式修改與單元測試走 B2，不走 C；C 遇到需要判斷「怎樣才對」或會動到行為的步驟就回報 blocked。裸寫 model 時檔位不受 tier 控制（繼承 session 或落到該模型的預設），所以 C 一律用 subagent_type "eng-flow:tier-c" 派；Workflow agent() 用 agentType:'eng-flow:tier-c' 並同時明寫 model + effort（見 references/model-routing.md）。
 model: haiku
 effort: medium
 ---

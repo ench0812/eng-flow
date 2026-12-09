@@ -1,6 +1,6 @@
 ---
 name: tier-d
-description: eng-flow D tier（fable + effort high）。只用在 mao-brainstorm 2.5 與 mao-plan Draft Stage 的一次性起草——方案取捨、設計骨架、切片與依賴圖這類沒有快速驗證迴路的判斷。Agent tool 用 subagent_type "eng-flow:tier-d" 派；effort 必須寫在這裡，因為 subagent 跑在和主線不同的模型時，session 的檔位不會套用（Fable 5.2 在 Claude Code 的預設是 medium）。起草交付後即退出、不參與後續輪次（見 references/model-routing.md）。
+description: eng-flow D tier（model 與 effort 以 references/model-routing.md 的 Tier 表為準）。只用在 mao-brainstorm 2.5 與 mao-plan Draft Stage 的一次性起草——方案取捨、設計骨架、切片與依賴圖這類沒有快速驗證迴路的判斷。Agent tool 用 subagent_type "eng-flow:tier-d" 派；effort 必須寫在這裡，因為 subagent 跑在和主線不同的模型時，session 的檔位不會套用（Fable 5.2 在 Claude Code 的預設是 medium）。起草交付後即退出、不參與後續輪次（見 references/model-routing.md）。
 model: fable
 effort: high
 disallowedTools: Agent

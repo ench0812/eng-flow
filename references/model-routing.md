@@ -112,10 +112,28 @@ Fable 5.2 的 input／output 單價是 Opus 的 2 倍（5.1 是 2.5 倍），cac
 
 **usage credits**：依方案與席次，Fable 的用量可能改扣 usage credits，而不是方案內含的額度。`/model` 選單的 Fable 列標有「Requires usage credits」就代表會改扣。在 `-p` 非互動模式下，Claude Code 會直接扣，不會先問。
 
+### Stage routing（mao-execute／mao-review 的派工對照）
+
+**這張表和上方 Tier 表是 eng-flow 內 tier／effort 的唯一權威**：skills 與 agents 的 description 只寫 tier 名稱與用途，不複述 model 或 effort 數值，要查就回到這裡。`scripts/check-plugin.sh` 的 `tier-authority` 規則逐一核對每個 `agents/tier-*.md` 的 frontmatter 與 Tier 表（`tier-d-arbiter` 對應 D 列），表上的列缺了或不同都會失敗。
+
+| Stage | Tier | A 層 effort |
+|-------|------|-------------|
+| implement：要自己想出解法（複雜商業邏輯、演算法、跨模組互動） | B1 | — |
+| implement：解法已寫在 spec／plan，只是落地（含會改變行為的樣板、config、migration，簡單程式修改、單元測試） | B2 | — |
+| spec-review／code-review（一般五軸） | B2 | — |
+| 文件摘要、純文件整理、機械掃描、log 歸納、格式轉換（不改變行為） | C | — |
+| 複雜 bug 排查、根因除錯 | A | `medium` |
+| plan 標記 architecture-level／high-uncertainty 的 stage，含其 review；任何安全相關的 stage（implement、機械掃描、設定變更等，不限 implement），含其 review | A | `medium` |
+| 跨模組重構 | A | `high` |
+| 安全／認證／授權／資料完整性相關的 spec-review／code-review | A | `high` |
+| 大型系統架構設計（設計本身是交付物，少見） | A | `xhigh` |
+
+一個 stage 同時符合 A 層多列時取最高 effort（例如高不確定性的跨模組重構用 `high`，安全審查用 `high`）；Workflow 與 Agent tool fallback 同一規則。`max` 不是任何列的預設，只由使用者在單次派工指定。
+
 ## Rules
 
-- **mao-execute pipeline**: implement 依任務性質選 B1 或 B2（plan 標記 architecture-level / high-uncertainty 的升 A，維持原本的 `effort:'medium'`；跨模組重構 stage 用 `high`；大型系統架構設計類 stage 用 `xhigh`）；spec-review / code-review 走 B2，plan 標記 architecture-level / high-uncertainty 的 stage、以及安全相關的 implement stage，含其 review，升 A（`medium`），其中安全 / 認證 / 授權 / 資料完整性相關的升 A 且 effort `high`；A 層多列同時相符時取最高 effort。
-- **mao-review reviewer dispatch**: default B2（Workflow：`agentType:'eng-flow:tier-b2'` + `model:"haiku"` + `effort:'xhigh'`；Agent tool：`subagent_type:"eng-flow:tier-b2"`）。High-risk changes (security, auth, data integrity) → A（omit `model` + `effort:'high'`，維持不變；Agent tool：`senior-reviewer`）。
+- **mao-execute pipeline**: stage 對應哪個 tier、A 層用哪一檔 effort，都以上方「Stage routing」表為準；mao-execute 只寫 tier 名稱，不複述 effort 數值。
+- **mao-review reviewer dispatch**: 預設 B2，高風險變更（安全、認證、資料完整性）走 A；檔位與派工寫法見上方「Stage routing」與 Tier 表（A 列 Agent tool 用 `senior-reviewer`）。
 - **Plugin agents** (`agents/`, invoked as `eng-flow:<name>`): tier-b1=B1, tier-b2=B2, tier-c=C, tier-d=D（起草）, tier-d-arbiter=D（仲裁，唯讀）。B、C、D 層在 Agent tool 路徑上的預設檔位就寫在這些檔的 frontmatter（D 只走 Agent tool，不用於 Workflow）；Workflow `agent()` 自 2026-10-16 起也用 `opts.agentType` 指名它們，讓 compact 視窗、快取 TTL 與本文的讀檔／等待紀律在兩條路徑都生效，同時照舊明寫 `model` + `effort`（tier 配對不依賴 agentType 怎麼解析）。
 - **Named user-level agents** (`~/.claude/agents/`): senior-reviewer=A, root-cause-debugger=A, implementer=B2（其定義就是「依明確 spec 落地」）, mechanical-scanner=C；另有同名覆蓋內建版的 `Explore`（Haiku 5.5，2026-10-09）。frontmatter 的 effort：senior-reviewer 是 `high`（只收安全、認證、授權、資料完整性審查與 ISO 27001／合規稽核；一般五軸 review 派 `eng-flow:tier-b2`），root-cause-debugger 是 `medium`，implementer、Explore 是 `xhigh`（2026-12-04 起；Explore 維持 `xhigh` 是為了程式搜尋的召回率），mechanical-scanner 自 2026-12-09 起是 `medium`（與 tier-c 一致）。These apply to Agent-tool dispatch only — Workflow `agent()` does NOT consult them; route Workflow stages explicitly with the table above.
 - **Effort 寫在哪**：Workflow `agent()` 用 `opts.effort`；agent 定義檔（plugin `agents/*.md` 或 `~/.claude/agents/*.md`）用 frontmatter `effort:`；Agent tool 的 `effort` 參數只在要偏離定義檔檔位時帶（開發困難要提升、或直接派沒有定義檔的 A 層；A 層依任務帶 `medium`／`high`／`xhigh`，安全類 review 帶 `high`，`max` 只在使用者明講時帶），它對 frontmatter 的覆蓋行為以該次 subagent transcript 核對，不要假設。每一層都明寫——omit 時 stage 的檔位不受 tier 控制（繼承 session 或落到該模型的預設，見上方 B 層段落），分層就失去意義。

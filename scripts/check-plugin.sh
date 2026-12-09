@@ -3,7 +3,8 @@
 # 只讀 plugin 根目錄之下的檔案，不碰 ~/.claude 等外部設定）。
 #
 # 為什麼要有這支：這個 plugin 有幾組「同一件事寫在好幾個地方」的事實——tier 的
-# model/effort 同時出現在 agent frontmatter、description、三份文件的表格與派工範例；
+# model/effort 同時出現在 agent frontmatter、references/model-routing.md 的 Tier 表（文字權威）
+# 與文件的表格、派工範例（description 與 skills 已改成只寫 tier 名稱、不複述數值）；
 # hooks.json、hooks/*.sh、tests/ 三者要互相對得上；文件裡指向檔案的路徑會隨檔案搬動
 # 而過時。這些在改的當下都看起來「只是改一個地方」，漏掉的那一處不會報錯，只會讓某天的
 # 派工悄悄走錯檔位（派工時沒帶 effort 的話，寫錯的下場是檔位不受 tier 控制：
@@ -25,9 +26,14 @@
 #   （缺 jq/awk/git、根目錄不對、pre-push 求不出比較基準）。一律 fail-closed，不會 SKIP 後回 0。
 #
 # 檢查項（括號內是輸出裡的規則 id）：
-#   1. tier 一致性：唯一來源是 agents/tier-*.md frontmatter 的 model:／effort:。
+#   1. tier 一致性：機制是 agents/tier-*.md frontmatter 的 model:／effort:，
+#      文字上的唯一權威是 references/model-routing.md 的 Tier 表；兩者必須相同（tier-authority）。
 #      (tier-frontmatter) frontmatter 缺 model 或 effort
-#      (tier-desc)        同檔 description 括號裡的「（sonnet + effort xhigh）」與 frontmatter 不符
+#      (tier-authority)   references/model-routing.md 的 Tier 表缺某個 tier 的列（tier-d-arbiter 對應 D 列）、
+#                         同一個 tier 有兩列，或該列的 model／effort 與 frontmatter 不同。
+#                         tier-table 只檢查「有寫出來的列」，缺一列照樣通過；這條補上「一定要有」。
+#      (tier-desc)        description 不得再寫「（haiku + effort xhigh）」這類 model + effort 配對：
+#                         數值只放在 frontmatter 與 Tier 表，description 只寫 tier 名稱與用途
 #      (tier-line)        skills/ references/ agents/ 裡，同一組寫法（以 + 或 , 相連的
 #                         eng-flow:tier-X / model:V / effort:V，順序不限）的值與該 tier 不符
 #      (tier-table)       表格列首格為 tier 標籤（**B1**／**B2**／**C**／**D**，由 agents/tier-*.md 檔名推得）時，
@@ -338,7 +344,8 @@ END { printf "%s|%d|%s|%d|%d|%s|%s\n", model, ml, effort, el, dl, dmodel, deffor
 AWK
 
 # 規則 1（tier-line／tier-table／tier-unknown）與規則 2（dispatch-*）。
-# 變數：TIERS="tier-b1:sonnet:xhigh;tier-b2:haiku:medium;..."  MARK=放行標記
+# 變數：TIERS="tier-b1:sonnet:high;tier-b2:haiku:xhigh;tier-c:haiku:medium;tier-d:fable:high;..."（格式範例，
+# 實際值由 agents/tier-*.md frontmatter 即時組出，不要把這行當成現況）  MARK=放行標記
 IFS= read -r -d '' AWK_DOCSCAN <<'AWK' || true
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
 function firstword(s) { if (match(s, /[a-z][a-z0-9]*/)) return substr(s, RSTART, RLENGTH); return "" }
@@ -452,6 +459,53 @@ BEGIN {
 }
 AWK
 
+# 規則 1（tier-authority）：references/model-routing.md 的 Tier 表是 tier 檔位的文字權威。
+# 變數：TIERS="tier-b1:sonnet:high;..."（同上）。tier 名稱 → 列標籤：去掉 tier- 前綴、取第一個 - 之前、轉大寫
+# （tier-b1→B1，tier-d-arbiter→D：仲裁與起草同屬 D 列）。逐檔比對、不以標籤當 key 覆蓋，所以兩個 D 檔各自核對。
+# 只讀第一張表頭為「| Tier | Model | Effort |」的表，到第一個非表格行為止。
+IFS= read -r -d '' AWK_AUTH <<'AWK' || true
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function firstword(s) { if (match(s, /[a-z][a-z0-9]*/)) return substr(s, RSTART, RLENGTH); return "" }
+function bad(msg, ln) { printf "%s:%d: [tier-authority] %s\n", FILENAME, ln, msg }
+BEGIN {
+  nn = split(TIERS, tl, ";")
+  for (i = 1; i <= nn; i++) {
+    split(tl[i], f, ":")
+    names[i] = f[1]; tmodel[f[1]] = f[2]; teffort[f[1]] = f[3]
+    lab = toupper(substr(f[1], 6)); sub(/-.*/, "", lab)
+    labof[f[1]] = lab
+  }
+  state = 0; hdr = 1
+}
+{
+  line = $0; sub(/\r$/, "", line)
+  if (state == 0) {
+    if (line ~ /^[ ]*[|][ ]*Tier[ ]*[|][ ]*Model[ ]*[|][ ]*Effort[ ]*[|]/) { state = 1; hdr = FNR }
+    next
+  }
+  if (state == 1) {
+    if (line !~ /^[ ]*[|]/) { state = 2; next }
+    split(line, c, "|")
+    lab = trim(c[2])
+    if (lab ~ /^[*][*][A-Za-z0-9]+[*][*]$/) {
+      L = toupper(substr(lab, 3, length(lab) - 4))
+      cnt[L]++
+      if (cnt[L] == 1) { rl[L] = FNR; rm[L] = firstword(tolower(c[3])); re[L] = firstword(tolower(c[4])) }
+      else bad("Tier 表有兩列 " lab "，唯一權威不能有兩個答案", FNR)
+    }
+  }
+}
+END {
+  if (state == 0) { bad("找不到 Tier 表（表頭需為「| Tier | Model | Effort |」）；沒有權威就無法核對 agents/tier-*.md", 1); exit }
+  for (i = 1; i <= nn; i++) {
+    t = names[i]; L = labof[t]
+    if (!(L in cnt)) { bad("Tier 表缺少 " L " 列，但 agents/" t ".md 存在（" t " 對應 " L " 列）", hdr); continue }
+    if (rm[L] != tmodel[t]) bad("Tier 表 " L " 列的 model 是「" rm[L] "」，agents/" t ".md frontmatter 是「" tmodel[t] "」", rl[L])
+    if (re[L] != teffort[t]) bad("Tier 表 " L " 列的 effort 是「" re[L] "」，agents/" t ".md frontmatter 是「" teffort[t] "」", rl[L])
+  }
+}
+AWK
+
 # 規則 4：抽出反引號內以 plugin 目錄開頭的路徑候選，輸出 file<TAB>line<TAB>token，存在性交給 shell 判斷。
 IFS= read -r -d '' AWK_PROSE <<'AWK' || true
 FNR == 1 { fence = 0 }
@@ -495,11 +549,10 @@ for f in ${tier_files[@]+"${tier_files[@]}"}; do
   [ -n "$t_effort" ] || { bad "$f" 1 tier-frontmatter "frontmatter 缺少 effort:"; ok=0; }
   [ "$ok" = 1 ] || continue
   TIERS_SPEC="${TIERS_SPEC:+$TIERS_SPEC;}$name:$t_model:$t_effort"
-  if [ -z "$t_dm" ] || [ -z "$t_de" ]; then
-    bad "$f" "${t_dl:-1}" tier-desc "description 缺少「（$t_model + effort $t_effort）」這樣的 model／effort 標示"
-  else
-    [ "$t_dm" = "$t_model" ]  || bad "$f" "$t_dl" tier-desc "description 括號寫 model「$t_dm」，frontmatter 是「$t_model」"
-    [ "$t_de" = "$t_effort" ] || bad "$f" "$t_dl" tier-desc "description 括號寫 effort「$t_de」，frontmatter 是「$t_effort」"
+  # description 不複述數值（去重）：複述的那份沒有人比對，漂移後 Agent tool 的 agent 清單會顯示過時檔位。
+  # 不論寫的值對不對都拒絕（相符也拒絕），否則下一次改檔位時只改了 frontmatter 的人會被引回「兩處都要改」。
+  if [ -n "$t_dm" ] || [ -n "$t_de" ]; then
+    bad "$f" "${t_dl:-1}" tier-desc "description 括號寫了 model + effort 配對（「$t_dm + effort $t_de」）；數值只放 frontmatter 與 references/model-routing.md 的 Tier 表，description 改成只寫 tier 名稱與用途"
   fi
 done
 
@@ -507,6 +560,13 @@ done
 if [ -n "$TIERS_SPEC" ]; then
   out="$(awk -v "TIERS=$TIERS_SPEC" -v "MARK=$MARK_DISPATCH" "$AWK_DOCSCAN" "${DOCS[@]}")" || die_env "awk 掃描派工寫法失敗"
   emit "$out"
+  # tier-authority：權威表一定要在、每個 tier 一定要有列（tier-table 只檢查有寫出來的列）
+  if [ ! -f references/model-routing.md ]; then
+    bad references/model-routing.md 1 tier-authority "找不到 references/model-routing.md（tier 檔位的唯一權威）"
+  else
+    out="$(awk -v "TIERS=$TIERS_SPEC" "$AWK_AUTH" references/model-routing.md)" || die_env "awk 核對 Tier 表失敗"
+    emit "$out"
+  fi
 fi
 
 # =====================================================================

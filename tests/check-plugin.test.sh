@@ -65,8 +65,9 @@ fix() { local name="$1" want="$2"; shift 2; run_check "$T" ; check_out "$name" "
 # 基底 fixture：最小但完整的 plugin 樹，必須通過。
 # ---------------------------------------------------------------------
 mk_agent() { # mk_agent <dir> <name> <model> <effort>
-  printf -- '---\nname: %s\ndescription: %s tier（%s + effort %s）。測試用。\nmodel: %s\neffort: %s\n---\n\nbody\n' \
-    "$2" "$2" "$3" "$4" "$3" "$4" > "$1/agents/$2.md"
+  # description 只寫 tier 名稱與用途，不帶「（model + effort X）」：數值只放 frontmatter 與 Tier 表（tier-desc 會拒絕複述）
+  printf -- '---\nname: %s\ndescription: %s tier。測試用。\nmodel: %s\neffort: %s\n---\n\nbody\n' \
+    "$2" "$2" "$3" "$4" > "$1/agents/$2.md"
 }
 hooks_json() { # hooks_json <file> <hook 檔名>... ：每個檔名一支 command，順序即註冊順序
   local f="$1" n first=1; shift
@@ -87,6 +88,7 @@ build_base() {
   mk_agent "$d" tier-b2 sonnet medium
   mk_agent "$d" tier-c haiku low
   mk_agent "$d" tier-d fable high
+  mk_agent "$d" tier-d-arbiter fable high      # 仲裁與起草同屬 Tier 表的 D 列
   cat > "$d/skills/demo/SKILL.md" <<'EOF'
 # demo skill
 Workflow: `agentType:'eng-flow:tier-b1'` + `model:"sonnet"` + `effort:'xhigh'`; Agent tool: `subagent_type:"eng-flow:tier-b2"`.
@@ -97,14 +99,14 @@ Counter-example: writing `model:"sonnet"` directly inherits the session effort. 
 Mixed line: `agentType:'eng-flow:tier-b2'` + `model:"sonnet"` + `effort:'medium'` in Workflow; for high risk use A = omit `model` + `effort:'high'`
 Other model: Agent(subagent_type: "general-purpose", model: "opus")
 Draft: Agent(subagent_type: "eng-flow:tier-d", description: "Draft", prompt: x)
-Prose paths: `references/demo.md`, `bash scripts/foo.sh --x`, `agents/tier-*.md`, `skills/<name>/SKILL.md`, `~/.claude/scripts/user-only.sh`, `scripts/foo.sh:12`, `references/demo.md#section`
+Prose paths: `references/model-routing.md`, `bash scripts/foo.sh --x`, `agents/tier-*.md`, `skills/<name>/SKILL.md`, `~/.claude/scripts/user-only.sh`, `scripts/foo.sh:12`, `references/model-routing.md#section`
 User project path: `tests/some/where.ts` <!-- check-plugin: allow path -->
 
 ```bash
 bash scripts/not-in-this-plugin.sh
 ```
 EOF
-  cat > "$d/references/demo.md" <<'EOF'
+  cat > "$d/references/model-routing.md" <<'EOF'
 # demo reference
 | Tier | Model | Effort | How |
 |---|---|---|---|
@@ -169,12 +171,34 @@ fix "tier-frontmatter：缺 model" 1 '^agents/tier-c\.md:1: \[tier-frontmatter\]
 new_tree t1c; rm -f "$T"/agents/tier-*.md
 fix "tier-frontmatter：沒有任何 tier agent" 1 '\[tier-frontmatter\]'
 
-new_tree t2; sed -i 's/effort xhigh）/effort high）/' "$T/agents/tier-b1.md"
-fix "tier-desc：description 括號的 effort 與 frontmatter 不符" 1 '^agents/tier-b1\.md:3: \[tier-desc\].*high'
-new_tree t2b; sed -i 's/（sonnet + effort medium）/（opus + effort medium）/' "$T/agents/tier-b2.md"
-fix "tier-desc：description 括號的 model 與 frontmatter 不符" 1 '^agents/tier-b2\.md:3: \[tier-desc\].*opus'
-new_tree t2c; sed -i 's/（haiku + effort low）//' "$T/agents/tier-c.md"
-fix "tier-desc：description 沒有括號標示" 1 '^agents/tier-c\.md:3: \[tier-desc\]'
+# tier-desc：description 不得複述 model + effort 配對。基底的 description 沒有括號，已由「基底通過」證明「不寫就放行」；
+# 這裡證明三種寫法都擋：與 frontmatter 相符（去重的重點：相符也拒絕）、effort 不符、model 不符，全形與半形括號都算。
+new_tree t2; sed -i 's/ tier。測試用/ tier（sonnet + effort xhigh）。測試用/' "$T/agents/tier-b1.md"
+fix "tier-desc：description 括號複述 model + effort（與 frontmatter 相符也拒絕）" 1 '^agents/tier-b1\.md:3: \[tier-desc\].*sonnet \+ effort xhigh'
+new_tree t2b; sed -i 's/ tier。測試用/ tier（opus + effort medium）。測試用/' "$T/agents/tier-b2.md"
+fix "tier-desc：description 括號複述且 model 與 frontmatter 不符" 1 '^agents/tier-b2\.md:3: \[tier-desc\].*opus \+ effort medium'
+new_tree t2c; sed -i 's/ tier。測試用/ tier(haiku + effort high)。測試用/' "$T/agents/tier-c.md"
+fix "tier-desc：半形括號複述 effort 不符" 1 '^agents/tier-c\.md:3: \[tier-desc\].*haiku \+ effort high'
+
+# tier-authority：references/model-routing.md 的 Tier 表是文字權威；tier-table 只查「有寫出來的列」，缺列照樣通過，這裡補「一定要有」
+new_tree a1; sed -i '/^| \*\*C\*\* /d' "$T/references/model-routing.md"
+fix "tier-authority：Tier 表缺 C 列（tier-table 抓不到）" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表缺少 C 列.*tier-c'
+check_absent "tier-authority：缺列時 tier-table 沒有報（只有新規則有鑑別力）" '\[tier-table\]'
+new_tree a2; sed -i 's/^effort: high$/effort: medium/' "$T/agents/tier-d-arbiter.md"
+fix "tier-authority：tier-d-arbiter 單獨漂移（對應 D 列）" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表 D 列的 effort 是「high」.*tier-d-arbiter.*「medium」'
+check_absent "tier-authority：arbiter 漂移時 tier-table／tier-desc 沒有報" '\[tier-(table|desc)\]'
+new_tree a3; printf '%s\n' '| **B1** | Sonnet | `xhigh` | dup |' >> "$T/references/model-routing.md"
+fix "tier-authority：Tier 表同一個 tier 有兩列" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表有兩列 \*\*B1\*\*'
+new_tree a4; rm -f "$T/references/model-routing.md"
+fix "tier-authority：沒有 references/model-routing.md" 1 '^references/model-routing\.md:1: \[tier-authority\] 找不到'
+new_tree a5; sed -i 's/^| Tier | Model | Effort | How |$/| 層級 | 模型 | 檔位 | How |/' "$T/references/model-routing.md"
+fix "tier-authority：找不到 Tier 表（表頭被改掉）" 1 '^references/model-routing\.md:1: \[tier-authority\] 找不到 Tier 表'
+new_tree a6; mk_agent "$T" tier-e haiku high
+fix "tier-authority：新增 tier agent 卻沒在 Tier 表登記" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表缺少 E 列.*tier-e'
+new_tree a7; sed -i 's/^model: haiku$/model: sonnet/' "$T/agents/tier-c.md"
+fix "tier-authority：frontmatter 的 model 與 Tier 表 C 列不符" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\] Tier 表 C 列的 model 是「haiku」.*「sonnet」'
+new_tree a8; sed -i '/^| \*\*B2\*\* /d' "$T/references/model-routing.md"; printf '%s\n' '| **B2** | sonnet | `Medium` | moved |' >> "$T/references/model-routing.md"
+fix "tier-authority：列的順序不影響（B2 列搬到表尾仍通過）" 0 '^check-plugin: OK'
 
 new_tree t3; sed -i "s/effort:'xhigh'/effort:'medium'/" "$T/skills/demo/SKILL.md"
 fix "tier-line：+ 相連寫法的 effort 不符" 1 '^skills/demo/SKILL\.md:2: \[tier-line\].*tier-b1.*effort.*medium'
@@ -187,19 +211,19 @@ fix "tier-line：同一組寫法混了兩個 tier" 1 '^skills/demo/SKILL\.md:[0-
 new_tree t3e; printf '%s\n' "- 範例 agentType:'eng-flow:tier-b1', model:'haiku'" >> "$T/agents/tier-b1.md"
 fix "tier-line：agents/ 底下的檔案也要掃" 1 '^agents/tier-b1\.md:[0-9]+: \[tier-line\]'
 
-new_tree t4; sed -i 's/| `xhigh` |/| `high` |/' "$T/references/demo.md"
-fix "tier-table：B1 列的 effort 欄不符" 1 '^references/demo\.md:5: \[tier-table\].*effort'
-new_tree t4b; sed -i 's/| haiku（Haiku 5.5） |/| sonnet（x） |/' "$T/references/demo.md"
-fix "tier-table：C 列的 model 欄不符" 1 '^references/demo\.md:7: \[tier-table\].*model'
+new_tree t4; sed -i 's/| `xhigh` |/| `high` |/' "$T/references/model-routing.md"
+fix "tier-table：B1 列的 effort 欄不符" 1 '^references/model-routing\.md:5: \[tier-table\].*effort'
+new_tree t4b; sed -i 's/| haiku（Haiku 5.5） |/| sonnet（x） |/' "$T/references/model-routing.md"
+fix "tier-table：C 列的 model 欄不符" 1 '^references/model-routing\.md:7: \[tier-table\].*model'
 # N8：欄位大小寫不影響比對（基底裡 B1 的 model 寫 Sonnet、B2 的 effort 寫 Medium 必須通過）；寫成別的值照樣抓
-new_tree t4c; printf '%s\n' '| **B2** | Opus | Medium | x |' >> "$T/references/demo.md"
-fix "tier-table：大小寫不同但值也不同（Opus）→ 拒絕，並以小寫回報" 1 '^references/demo\.md:[0-9]+: \[tier-table\].*B2.*model 欄是「opus」'
-new_tree t4d; printf '%s\n' '| **B1** | SONNET | `High` | x |' >> "$T/references/demo.md"
-fix "tier-table：model 大寫相符、effort 值不符（High）→ 只報 effort" 1 '^references/demo\.md:[0-9]+: \[tier-table\].*B1.*effort 欄是「high」'
+new_tree t4c; printf '%s\n' '| **B2** | Opus | Medium | x |' >> "$T/references/model-routing.md"
+fix "tier-table：大小寫不同但值也不同（Opus）→ 拒絕，並以小寫回報" 1 '^references/model-routing\.md:[0-9]+: \[tier-table\].*B2.*model 欄是「opus」'
+new_tree t4d; printf '%s\n' '| **B1** | SONNET | `High` | x |' >> "$T/references/model-routing.md"
+fix "tier-table：model 大寫相符、effort 值不符（High）→ 只報 effort" 1 '^references/model-routing\.md:[0-9]+: \[tier-table\].*B1.*effort 欄是「high」'
 check_absent "tier-table：大寫的 SONNET 不被誤報成 model 不符" 'B1.*model 欄是'
 # D 列的標籤由 agents/tier-d.md 檔名推得（不是寫死的 B1/B2/C 清單）；effort 寫成 medium（Fable 5.2 的 Claude Code 預設）要擋
-new_tree t4e; sed -i 's/| fable（目前解析為 `claude-fable-5-2`） | `high` |/| fable（目前解析為 `claude-fable-5-2`） | `medium` |/' "$T/references/demo.md"
-fix "tier-table：D 列的 effort 欄不符" 1 '^references/demo\.md:8: \[tier-table\].*D.*effort 欄是「medium」'
+new_tree t4e; sed -i 's/| fable（目前解析為 `claude-fable-5-2`） | `high` |/| fable（目前解析為 `claude-fable-5-2`） | `medium` |/' "$T/references/model-routing.md"
+fix "tier-table：D 列的 effort 欄不符" 1 '^references/model-routing\.md:8: \[tier-table\].*D.*effort 欄是「medium」'
 
 new_tree t5; printf '%s\n' "Stale: \`agentType:'eng-flow:tier-z'\`" >> "$T/skills/demo/SKILL.md"
 fix "tier-unknown：引用不存在的 tier agent" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-z'
@@ -208,8 +232,8 @@ fix "tier-unknown：引用不存在的 tier agent" 1 '^skills/demo/SKILL\.md:[0-
 echo "== 規則 2：派工寫法 lint =="
 new_tree d1; printf '%s\n' "Dispatch with \`model:\"haiku\"\` for scanning." >> "$T/skills/demo/SKILL.md"
 fix "dispatch-model：haiku 同一行沒有 eng-flow:tier-" 1 '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-model\].*haiku'
-new_tree d1b; printf '%s\n' "Use model: sonnet here." >> "$T/references/demo.md"
-fix "dispatch-model：references/ 也要掃、無引號寫法" 1 '^references/demo\.md:[0-9]+: \[dispatch-model\].*sonnet'
+new_tree d1b; printf '%s\n' "Use model: sonnet here." >> "$T/references/model-routing.md"
+fix "dispatch-model：references/ 也要掃、無引號寫法" 1 '^references/model-routing\.md:[0-9]+: \[dispatch-model\].*sonnet'
 # 裸寫 fable：subagent 跑在不同模型時 session 的 effort 不套用，會落到 Fable 的預設檔位，所以和 sonnet／haiku 一樣要走 tier agent
 new_tree d1e; printf '%s\n' 'Agent(subagent_type: "general-purpose", model: "fable", prompt: x)' >> "$T/skills/demo/SKILL.md"
 fix "dispatch-model：裸寫 fable（沒走 eng-flow:tier-d）" 1 '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-model\].*fable'
@@ -220,16 +244,16 @@ fix "dispatch-model：path 標記不能放行 dispatch（標記各管各的規�
 
 new_tree d2; printf '%s\n' "Agent(subagent_type: \"tier-b1\", prompt: x)" >> "$T/skills/demo/SKILL.md"
 fix "dispatch-prefix：subagent_type 缺 eng-flow: 前綴" 1 '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-prefix\]'
-new_tree d2b; printf '%s\n' "agent({ agentType:'tier-c', model:'haiku', effort:'low' })" >> "$T/references/demo.md"
-fix "dispatch-prefix：agentType 缺前綴（references/）" 1 '^references/demo\.md:[0-9]+: \[dispatch-prefix\]'
+new_tree d2b; printf '%s\n' "agent({ agentType:'tier-c', model:'haiku', effort:'low' })" >> "$T/references/model-routing.md"
+fix "dispatch-prefix：agentType 缺前綴（references/）" 1 '^references/model-routing\.md:[0-9]+: \[dispatch-prefix\]'
 new_tree d2c; printf '%s\n' "Use subagent_type \"tier-b2\" to dispatch." >> "$T/agents/tier-b2.md"
 fix "dispatch-prefix：agents/ 底下、無冒號寫法" 1 '^agents/tier-b2\.md:[0-9]+: \[dispatch-prefix\]'
 
 # S6：JSON 的鍵是帶引號的（"subagent_type": "tier-b1"）。基底裡已放兩行正確的 JSON 寫法（必須通過）。
 new_tree j1; printf '%s\n' '{"subagent_type": "tier-b1", "model": "sonnet"}' >> "$T/skills/demo/SKILL.md"
 fix "JSON 鍵帶引號：缺 eng-flow: 前綴、model 又沒走 tier agent" 1 '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-prefix\]' '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-model\].*sonnet'
-new_tree j2; printf '%s\n' '{"subagent_type": "general-purpose", "model": "haiku"}' >> "$T/references/demo.md"
-fix "JSON 鍵帶引號：model 直接寫 haiku → dispatch-model" 1 '^references/demo\.md:[0-9]+: \[dispatch-model\].*haiku'
+new_tree j2; printf '%s\n' '{"subagent_type": "general-purpose", "model": "haiku"}' >> "$T/references/model-routing.md"
+fix "JSON 鍵帶引號：model 直接寫 haiku → dispatch-model" 1 '^references/model-routing\.md:[0-9]+: \[dispatch-model\].*haiku'
 new_tree j3; printf '%s\n' '{"subagent_type": "eng-flow:tier-b1", "model": "haiku", "effort": "xhigh"}' >> "$T/skills/demo/SKILL.md"
 fix "JSON 鍵帶引號：tier-b1 的 model 寫成 haiku → tier-line" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-line\].*tier-b1.*model.*haiku'
 new_tree j4; printf '%s\n' '{"effort": "high", "subagent_type": "eng-flow:tier-b2", "model": "sonnet"}' >> "$T/skills/demo/SKILL.md"
@@ -285,8 +309,8 @@ new_tree p1; printf '%s\n' "Also see \`scripts/ghost.sh\`." >> "$T/README.md"
 fix "prose-path：README.md 裡不存在的路徑" 1 '^README\.md:[0-9]+: \[prose-path\].*scripts/ghost\.sh'
 new_tree p1b; printf '%s\n' "Run \`bash scripts/ghost.sh --x\` first." >> "$T/skills/demo/SKILL.md"
 fix "prose-path：命令 span 內的第二個 token" 1 '^skills/demo/SKILL\.md:[0-9]+: \[prose-path\].*scripts/ghost\.sh'
-new_tree p1c; printf '%s\n' "Read \`\${CLAUDE_PLUGIN_ROOT}/references/missing.md\`." >> "$T/references/demo.md"
-fix "prose-path：\${CLAUDE_PLUGIN_ROOT}/ 前綴也要驗" 1 '^references/demo\.md:[0-9]+: \[prose-path\].*references/missing\.md'
+new_tree p1c; printf '%s\n' "Read \`\${CLAUDE_PLUGIN_ROOT}/references/missing.md\`." >> "$T/references/model-routing.md"
+fix "prose-path：\${CLAUDE_PLUGIN_ROOT}/ 前綴也要驗" 1 '^references/model-routing\.md:[0-9]+: \[prose-path\].*references/missing\.md'
 new_tree p1d; printf '%s\n' "Template \`scripts/nodir/<x>.sh\` and \`hooks/ghost.sh:12\`." >> "$T/skills/demo/SKILL.md"
 fix "prose-path：佔位符只驗到目錄、:行號會被去掉" 1 '\[prose-path\].*scripts/nodir/<x>\.sh' '\[prose-path\].*hooks/ghost\.sh:12'
 new_tree p1e; printf '%s\n' "Pattern \`agents/nothing-*.md\` matches nothing." >> "$T/skills/demo/SKILL.md"
@@ -310,11 +334,14 @@ new_tree c0; printf 'a\r\n' > "$T/probe.txt"
 if [ "$(awk '{ print ($0 == "a") }' "$T/probe.txt")" = 0 ]; then ok; else ng "CRLF 的前提：shim 之下 awk 看得到行尾 \\r" "shim 沒有生效，這一節的測試不具鑑別力"; fi
 new_tree c1; crlf_md
 fix "CRLF 的 .md：基底照樣通過（frontmatter 與 agents 的 model: 行不被誤判）" 0 '^check-plugin: OK'
-new_tree c2; crlf_md; sed -i 's/| `xhigh` |/| `high` |/' "$T/references/demo.md"
-fix "CRLF 的 .md：tier-table 錯誤照樣抓到" 1 '^references/demo\.md:5: \[tier-table\].*effort'
+new_tree c2; crlf_md; sed -i 's/| `xhigh` |/| `high` |/' "$T/references/model-routing.md"
+fix "CRLF 的 .md：tier-table 錯誤照樣抓到" 1 '^references/model-routing\.md:5: \[tier-table\].*effort'
 check_absent "CRLF 的 .md：輸出不帶 CR" $'\r'
-new_tree c3; crlf_md; sed -i 's/effort xhigh）/effort high）/' "$T/agents/tier-b1.md"
+new_tree c3; sed -i 's/ tier。測試用/ tier（sonnet + effort high）。測試用/' "$T/agents/tier-b1.md"; crlf_md
 fix "CRLF 的 agent：tier-desc 錯誤照樣抓到" 1 '^agents/tier-b1\.md:3: \[tier-desc\].*high'
+new_tree c3b; sed -i 's/^effort: high$/effort: medium/' "$T/agents/tier-d-arbiter.md"; crlf_md   # 先植入再轉 CRLF：MSYS 的 sed -i 讀入時會吃掉 \r，CRLF 檔再改一次就變回 LF
+fix "CRLF 的 .md：tier-authority 照樣抓到（Tier 表列與 frontmatter 的 \\r 都被清掉）" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*tier-d-arbiter'
+check_absent "CRLF 的 .md：tier-authority 輸出不帶 CR" $'\r'
 new_tree c4; crlf_md; printf 'Dispatch with `model:"haiku"` for scanning.\r\n' >> "$T/skills/demo/SKILL.md"
 fix "CRLF 的 .md：dispatch-model 照樣抓到" 1 '^skills/demo/SKILL\.md:[0-9]+: \[dispatch-model\].*haiku'
 new_tree c5; crlf_md; printf 'Also see `scripts/ghost.sh`.\r\n' >> "$T/README.md"

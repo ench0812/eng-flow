@@ -1,6 +1,6 @@
 ---
 name: tier-b2
-description: eng-flow B2 tier（haiku + effort xhigh）。Spec 明確的實作（含會改變行為的樣板、config、migration，簡單程式修改與單元測試）、標準重構，以及 mao-execute 的 spec-review / code-review 與 mao-review 的預設 reviewer——解法已寫在 spec/plan 裡、只是落地或核對。Agent tool 用 subagent_type "eng-flow:tier-b2" 派；Workflow agent() 用 agentType:'eng-flow:tier-b2' 並同時明寫 model + effort（見 references/model-routing.md）。
+description: eng-flow B2 tier（model 與 effort 以 references/model-routing.md 的 Tier 表為準）。Spec 明確的實作（含會改變行為的樣板、config、migration，簡單程式修改與單元測試）、標準重構，以及 mao-execute 的 spec-review / code-review 與 mao-review 的預設 reviewer——解法已寫在 spec/plan 裡、只是落地或核對。Agent tool 用 subagent_type "eng-flow:tier-b2" 派；Workflow agent() 用 agentType:'eng-flow:tier-b2' 並同時明寫 model + effort（見 references/model-routing.md）。
 model: haiku
 effort: xhigh
 ---
