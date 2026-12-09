@@ -218,6 +218,22 @@ fix "tier-authority：反引號小寫 b1 也算同一個標籤（重複）" 1 '\
 # 第二張同表頭的表：第一張以外的表不會被讀到，等於權威有兩份
 new_tree a13; printf '\n%s\n%s\n%s\n' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' >> "$T/references/model-routing.md"
 fix "tier-authority：出現第二張同表頭的表 → 拒絕" 1 '^references/model-routing\.md:[0-9]+: \[tier-authority\].*第二張'
+# fenced code block 裡的表頭範例不是第二張表（Codex 第 2 輪 N1 後半）；但 fenced 之外真正的第二張表仍要抓
+new_tree a14; printf '\n%s\n%s\n%s\n%s\n' '```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '```' >> "$T/references/model-routing.md"
+fix "tier-authority：fenced code block 內的同表頭範例 → 放行（不誤報第二張表）" 0 '^check-plugin: OK'
+new_tree a14b; printf '\n%s\n%s\n%s\n%s\n\n%s\n%s\n%s\n' '~~~' '| Tier | Model | Effort | How |' '|---|---|---|---|' '~~~' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' >> "$T/references/model-routing.md"
+fix "tier-authority：fenced 區塊結束後真正的第二張表仍要抓（錨定真正那張表的行號 15，不是 fenced 內的 11）" 1 '^references/model-routing\.md:15: \[tier-authority\].*第二張'
+check_absent "tier-authority：fenced 內的表頭（第 11 行）沒有被報成第二張" 'model-routing\.md:11:'
+# fence 的開關要照 CommonMark：``` 區塊裡的 ~~~ 行不是關閉；漏關要報錯，不能靜默吃掉其後的真第二張表；四個反引號的範例裡可以含 ``` 行
+new_tree a14d; printf '\n%s\n%s\n%s\n%s\n%s\n\n%s\n%s\n%s\n' '```' '~~~' '| Tier | Model | Effort | How |' '|---|---|---|---|' '```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' >> "$T/references/model-routing.md"
+fix "tier-authority：三反引號區塊內的波浪線 fence 不算關閉，其後真正的第二張表（第 16 行）仍要抓" 1 '^references/model-routing\.md:16: \[tier-authority\].*第二張'
+check_absent "tier-authority：混用 fence 時區塊內的表頭（第 12 行）沒有被報成第二張" 'model-routing\.md:12:'
+new_tree a14g; printf '\n%s\n\n%s\n%s\n%s\n' '```x``` 只是行內 code，不是 fence' '| Tier | Model | Effort | How |' '|---|---|---|---|' '| **B1** | Sonnet | `xhigh` | x |' >> "$T/references/model-routing.md"
+fix "tier-authority：行首三反引號但同行還有反引號（行內 code）不開 fence，其後真正的第二張表（第 12 行）仍要抓" 1 '^references/model-routing\.md:12: \[tier-authority\].*第二張'
+new_tree a14e; printf '\n%s\n%s\n' '```' '| Tier | Model | Effort | How |' >> "$T/references/model-routing.md"
+fix "tier-authority：fenced code block 漏關 → 報未關閉" 1 '^references/model-routing\.md:10: \[tier-authority\] 未關閉的 fenced code block'
+new_tree a14f; printf '\n%s\n%s\n%s\n%s\n%s\n' '````' '```' '| Tier | Model | Effort | How |' '|---|---|---|---|' '````' >> "$T/references/model-routing.md"
+fix "tier-authority：四反引號的範例裡含三反引號行與表頭 → 放行" 0 '^check-plugin: OK'
 new_tree a13b; printf '\n%s\n%s\n' '| Tier | Cost |' '|---|---|' >> "$T/references/model-routing.md"
 fix "tier-authority：表頭不同的其他表不受影響（放行）" 0 '^check-plugin: OK'
 
@@ -284,6 +300,16 @@ new_tree u1; sed -i 's/eng-flow:tier-d-arbiter"/eng-flow:tier-d-arbiter-typo"/' 
 fix "tier-unknown：D 列的仲裁引用拼成 tier-d-arbiter-typo（保留 tier-d 前綴）→ 拒絕" 1 '^references/model-routing\.md:8: \[tier-unknown\].*tier-d-arbiter-typo'
 new_tree u2; printf '%s\n' "Typo: \`subagent_type:\"eng-flow:tier-b1-extra\"\`" >> "$T/skills/demo/SKILL.md"
 fix "tier-unknown：散文裡 tier-b1-extra（保留 tier-b1 前綴）→ 拒絕" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-b1-extra'
+
+# 引用值取完整（tier- 後面緊接的大小寫英數與連字號全併入）再查是否為已知 agent：大寫尾巴、連續連字號都不能被截成已知前綴（Codex 第 2 輪 N2）
+new_tree u3; printf '%s\n' "Typo: \`subagent_type:\"eng-flow:tier-d-arbiter-TYPO\"\`" >> "$T/skills/demo/SKILL.md"
+fix "tier-unknown：tier-d-arbiter-TYPO（大寫尾巴）→ 拒絕" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-d-arbiter-TYPO'
+new_tree u4; printf '%s\n' "Typo: \`subagent_type:\"eng-flow:tier-d-arbiter--typo\"\`" >> "$T/skills/demo/SKILL.md"
+fix "tier-unknown：tier-d-arbiter--typo（連續連字號）→ 拒絕" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-d-arbiter--typo'
+new_tree u5; printf '%s\n' "Typo: \`agentType:'eng-flow:tier-B1'\`" >> "$T/skills/demo/SKILL.md"
+fix "tier-unknown：tier-B1（整個名稱大寫）→ 拒絕" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-B1'
+new_tree u6; printf '%s\n' "Glob: \`eng-flow:tier-*\` and \`agents/tier-*.md\` stay fine." >> "$T/skills/demo/SKILL.md"
+fix "tier-unknown：eng-flow:tier-* 這種萬用字元寫法不被當成引用 → 放行" 0 '^check-plugin: OK'
 
 new_tree t5; printf '%s\n' "Stale: \`agentType:'eng-flow:tier-z'\`" >> "$T/skills/demo/SKILL.md"
 fix "tier-unknown：引用不存在的 tier agent" 1 '^skills/demo/SKILL\.md:[0-9]+: \[tier-unknown\].*tier-z'

@@ -398,9 +398,10 @@ BEGIN {
   }
   # 鍵名後面都允許跟一個引號（[\"'`]?）：JSON 寫法 {"subagent_type": "tier-b1", "model": "sonnet"} 的鍵是帶引號的，
   # 少了這個，整段 lint 對 JSON 形式的派工範例完全沒有反應（掃描不到和通過外表一樣）
-  # tier 名稱要讀完整（含 tier-d-arbiter 這種多段名）：只取第一段會把 tier-d-arbiter-typo 讀成 tier-d，拼錯的引用就逃過 tier-unknown 與表格列歸屬檢查
+  # 引用值取完整：tier- 後面緊接的大小寫英數與連字號全併入，再查是否為已知 agent（含 tier-d-arbiter 這種多段名）。
+  # 只取一段或只收小寫，會把 tier-d-arbiter-typo、-TYPO、--typo 讀成已知前綴，拼錯的引用就逃過 tier-unknown 與表格列歸屬檢查
   keyt = "((agentType|subagent_type)[\"'`]?[ ]*[:=][ ]*[\"'`]?)?"
-  tokre = "(" keyt "eng-flow:tier-[a-z0-9]+(-[a-z0-9]+)*|model[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+|effort[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+)"
+  tokre = "(" keyt "eng-flow:tier-[A-Za-z0-9-]+|model[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+|effort[\"'`]?[ ]*[:=][ ]*[\"'`]?[a-z0-9._-]+)"
   gapre = "^[ `'\"+,{}()]*$"                            # 同一組寫法的 token 之間只允許這些字元
   prefre = "(subagent_type|agentType)[\"'`]?[ ]*[:=]?[ ]*[\"'`]?(" names ")([^a-z0-9-]|$)"
 }
@@ -510,6 +511,28 @@ BEGIN {
 }
 {
   line = $0; sub(/\r$/, "", line)
+  # fenced code block 內的表頭與表列只是範例，不是文件裡的表：不讀、不算第二張。fence 行本身會結束一張進行中的表。
+  # 只有同字元、長度不小於開頭、行尾只剩空白的 fence 行才關閉（CommonMark 的規則）；漏關或混用 ``` 與 ~~~ 時不能靜默吃掉其後的內容，
+  # 所以 END 會對「結束時 fence 仍開著」報錯。
+  if (line ~ /^[ ]*(```+|~~~+)/) {
+    match(line, /(```+|~~~+)/)
+    ftok = substr(line, RSTART, RLENGTH); frest = substr(line, RSTART + RLENGTH)
+    if (!fence) {
+      # 反引號 fence 的 info string 不可含反引號（CommonMark）：「```x``` 說明」只是行內 code，不是 fence 的開頭，照一般行處理
+      if (!(substr(ftok, 1, 1) == "`" && index(frest, "`") > 0)) {
+        fence = 1; fch = substr(ftok, 1, 1); fln = length(ftok); fstart = FNR
+        if (state == 1) {
+          if (sepwait) bad("Tier 表缺少分隔列（表頭下一行必須是 |---|…| 形式）", FNR)
+          sepwait = 0; state = 2
+        }
+        next
+      }
+    } else {
+      if (substr(ftok, 1, 1) == fch && length(ftok) >= fln && frest ~ /^[ \t]*$/) fence = 0
+      next
+    }
+  }
+  if (fence) next
   if (line ~ /^[ ]*[|][ ]*Tier[ ]*[|][ ]*Model[ ]*[|][ ]*Effort[ ]*[|]/) {
     if (state == 0) { state = 1; hdr = FNR; hn = ncells(line); sepwait = 1 }
     else bad("出現第二張同表頭的表（第 " hdr " 行已有一張）：只讀第一張，第二張不會被核對，唯一權威不能有兩份", FNR)
@@ -541,6 +564,7 @@ BEGIN {
   }
 }
 END {
+  if (fence) bad("未關閉的 fenced code block（第 " fstart " 行開始）：其後的內容都被略過，缺列與第二張表都可能漏報", fstart)
   if (state == 0) { bad("找不到 Tier 表（表頭需為「| Tier | Model | Effort |」）；沒有權威就無法核對 agents/tier-*.md", 1); exit }
   if (sepwait) bad("Tier 表缺少分隔列（表頭之後沒有任何內容）", hdr)
   for (i = 1; i <= nn; i++) {
