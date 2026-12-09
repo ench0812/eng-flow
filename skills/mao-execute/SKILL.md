@@ -91,7 +91,7 @@ A Workflow cannot obtain those rulings mid-run, so in a Workflow script either e
 **DONE:** Proceed to spec review.
 **DONE_WITH_CONCERNS:** Read concerns. If correctness/scope issue → address first. If observation → note and proceed.
 **NEEDS_CONTEXT:** Provide missing context and re-dispatch.
-**BLOCKED:** Assess: context problem → provide context. Task too large → split. "Needs B2" (a tier-C agent found the work changes program behavior but the spec already settles it) → re-dispatch to B2. "Needs a higher tier" (a tier-C or B2 agent hit a judgment call the spec does not settle) → re-dispatch one tier up (C → B2 → B1; B2 → B1). This is separate from the fix-round escalation path above, which applies when development stays hard after a stage ran. Plan wrong → escalate to user.
+**BLOCKED:** Assess: context problem → provide context. Task too large → split. "Needs B2" (a tier-C agent found the work changes program behavior but the spec already settles it) → re-dispatch to B2. "Needs a higher tier" (a tier-C or B2 agent hit a judgment call the spec does not settle) → re-dispatch straight to B1 (B2 stops on the same judgment calls, so C does not go through B2). This is separate from the fix-round escalation path above, which applies when development stays hard after a stage ran. Plan wrong → escalate to user.
 
 **A dispatched agent fails or dies mid-run:** first sweep leftovers, whatever the failure shape (`git status`, files added or changed this run, run the tests once to confirm it did not stop mid red→green). Then:
 - Context limit, stream idle timeout or OOM: re-dispatch with a smaller scope.
