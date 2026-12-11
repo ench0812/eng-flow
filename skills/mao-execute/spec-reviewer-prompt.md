@@ -13,7 +13,7 @@ You are reviewing whether an implementation matches its specification.
 [Paste the design doc's "Out of Scope" section verbatim, if this task traces back to a mao-brainstorm spec (the plan's `Spec:` header line cites the path). Leave empty if no spec exists — reviewer falls back to inferring scope creep.]
 
 ## What Implementer Claims They Built
-[From implementer's report]
+[From implementer's report, including its `acceptanceEvidence` entries verbatim]
 
 ## Verify Independently
 The implementer's report is a claim, not evidence — it may be incomplete or optimistic. Read the actual code and compare it to the requirements line by line, looking for missing and extra pieces.

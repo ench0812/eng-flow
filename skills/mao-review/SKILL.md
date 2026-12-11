@@ -120,7 +120,7 @@ Applies to findings the orchestrator receives, from a reviewer agent or from cod
 - **Whenever HEAD moves**, re-verify and re-review the diff since the last reviewed HEAD; this and the reviews the delivery contract requires happen regardless of the triage. Once a codex review of an earlier HEAD has actually completed (`完成(…)`; `RATE_LIMITED`, `FAILED` or zero-verification do not count), a later delta made up entirely of Optional/Nit fixes triaged as not must-fix, touching no security, authentication, authorization or data-correctness code (unsure counts as touching), is re-reviewed by Claude only (at most one `eng-flow:tier-b2` pass), never sent to codex (see *Convergence* below).
 - **Three fix-and-review rounds still producing new must-fix findings:** stop and report the rounds, usage and open items to the user. Model consensus never substitutes for scope authorization.
 
-Every dismissal and every won't-fix gets a written, specific one-line reason, recorded in the review report or the local task log; list the ones worth tracking as follow-up candidates for the user (do not open them yourself).
+Every dismissal and every won't-fix gets a written, specific one-line reason. It goes in the PR description under the heading `## 未處理的審查意見` (write `無` when there are none); only when there is no PR does it go in the review report; the local task log holds just a pointer to the PR or report. List the ones worth tracking as follow-up candidates for the user (do not open them yourself). For every reviewed PR, run `bash "${CLAUDE_PLUGIN_ROOT}/scripts/check-acceptance-evidence.sh"` on its description before integrating (e.g. piped from `gh pr view N --json body -q .body`): with `--reviewed -` when the description carries the acceptance-evidence table (PRs from mao-execute *Handling Implementer Status*), and with `--reviewed --review-only -` when it does not (that checks only that the `## 未處理的審查意見` section exists). It checks format only, exit 0 means it passed, exit 1 means fix the description, and any other exit code means the check did not run.
 
 ## Closing Cross-Check (Codex second opinion)
 
@@ -174,6 +174,20 @@ case to observe. Distinguish unverified inference, tool failure, and confirmed d
 independent incidents, not repeated findings in the same review loop. A passing review or fewer
 tokens alone does not prove improved outcomes. Feed this evidence to the user's existing
 retrospective when available; do not create a new mandatory workflow or global rule per finding.
+When the same shape of finding shows up a second time in a different PR, record it as a lint
+candidate and name its detectable shape (a pattern a grep or lint rule could express).
+Candidates go to the weekly mining roundup (once a week, at most 3, the owner picks which to
+adopt); do not add a mechanism for them inside the current review.
+The raw material is the local codex findings ledger (`~/.claude/cache/codex-review-findings.jsonl`,
+written by `scripts/codex-review.sh` on every `完成(…)`). Replies are passed through a secret
+redaction step before they are written: any line that contains a secret keyword (password, token,
+secret, api key, authorization and the like, case-insensitive) is replaced whole by `[REDACTED:line]`,
+so ordinary lines that merely mention such a word are lost too; private-key blocks, cloud key formats,
+JWTs, URL credentials, emails and phone numbers become `[REDACTED:<kind>]`. If redaction fails, the row
+keeps only fixed fields (time, severity, round, file:line locations) and is marked
+`redaction=failed`. Redaction is rule-based and will miss things, which is why the ledger also
+stays owner-only (0600), local, and is purged after 90 days — do not copy ledger rows into PRs,
+issues or shared reports without reading them first.
 
 ## Red Flags
 - PRs merged without review

@@ -41,6 +41,10 @@ need_tmp() { # $1=tmpd 的結果 $2=變數名稱
 }
 FIX="$(tmpd)"; need_tmp "$FIX" FIX
 # === TMP-PREAMBLE-END ===
+# finding 帳本隔離(2026-12-10): 腳本每次走到「完成(」就寫 ~/.claude/cache/codex-review-findings.jsonl,
+# 而多數 case 沒設 HOME——不導開的話,本檔每跑一次就往使用者真正的帳本灌一堆 stub 回覆。
+# 在任何呼叫腳本之前 export,所有 case(含子 shell 與 env 前綴的呼叫)都吃得到;要驗帳本的 case 另行覆寫。
+export CODEX_REVIEW_FINDINGS_LOG="$FIX/findings-default.jsonl"
 # Gate 隔離: 不可依賴「PATH 上找不到 codex」——腳本的 fallback 清單裡有 /usr/local/bin/codex,
 # 那是 Linux/macOS 的常見安裝位置,一旦命中這些 case 會拿 fixture 真的送出諮詢(花錢、打 API,
 # 而且要等到斷言拿不到 SKIP 才會叫)。改成確定性地在 Gate 2 擋下: login status 回非零。
@@ -62,6 +66,29 @@ ok() { # $1=desc  $2..=條件(直接當指令跑)
 }
 has()  { printf '%s' "$2" | grep -q "$1"; }
 hasnt() { ! printf '%s' "$2" | grep -q "$1"; }
+# finding 帳本斷言用(2026-12-10)。只在測試裡用 python3 驗 JSON;腳本執行期不依賴 python/jq。
+# 輸出一律 sys.stdout.write(不 print): Windows 的 python 文字模式會把 print 的換行寫成 \r\n,
+# $( ) 只吃掉 \n,留下的 \r 會讓字串比較靜默失敗。
+# 切列只認 \n(bytes 的 split),不用 str.splitlines: 後者也在 U+2028、U+0085、\x1c 等處切,
+# 而那些在 JSON 字串裡合法、不必跳脫——用 splitlines 會把合法的一列切壞,誤報成 JSON 無效。
+fl_n() { if [ -f "$1" ]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }   # $1=帳本 → 列數(不存在=0)
+fl_get() { # $1=帳本 $2=key → 最後一列該欄位的值(只用於 ASCII 欄位)
+  python3 -c 'import json,sys; sys.stdout.write(str(json.loads([l for l in sys.stdin.buffer.read().split(b"\n") if l][-1])[sys.argv[1]]))' "$2" < "$1" 2>/dev/null; }
+fl_grep_f() { if [ -f "$2" ]; then grep -c -F -- "$1" "$2"; else echo 0; fi; }   # 固定字串版 fl_grep_n
+fl_keys() { # $1=帳本 → 最後一列的欄位名(排序、逗號分隔)
+  python3 -c 'import json,sys; sys.stdout.write(",".join(sorted(json.loads([l for l in sys.stdin.buffer.read().split(b"\n") if l][-1]))))' < "$1" 2>/dev/null; }
+fl_valid() { # $1=帳本 → 每一列都能被 json.loads 解析(且至少一列)
+  python3 -c 'import json,sys
+ls = [l for l in sys.stdin.buffer.read().split(b"\n") if l]
+assert ls
+[json.loads(l) for l in ls]' < "$1" >/dev/null 2>&1; }
+fl_reply_eq() { # $1=帳本 $2=檔案(UTF-8) → 最後一列 reply 與該檔內容(去掉一個結尾換行)逐字相同
+  python3 -c 'import json,sys
+want = open(sys.argv[1], "rb").read().decode("utf-8")
+want = want[:-1] if want.endswith("\n") else want
+got = json.loads([l for l in sys.stdin.buffer.read().split(b"\n") if l][-1])["reply"]
+sys.exit(0 if want == got else 1)' "$2" < "$1" >/dev/null 2>&1; }
+fl_grep_n() { if [ -f "$2" ]; then grep -c -- "$1" "$2"; else echo 0; fi; }    # $1=字樣 $2=帳本 → 含該字樣的列數
 
 # === TMPD-SELFCHECK-BEGIN ===
 # --- tmpd／need_tmp 自我檢查(2026-10-14 codex 收尾抓到) ---
@@ -419,6 +446,313 @@ check_e2e "diff 內的 429 不觸發 RATE_LIMITED" 0 "完成(" "RATE_LIMITED"
 # 負控組: 真正的 429 出現在錯誤行上,仍必須判為 RATE_LIMITED(收窄不可改壞既有行為)
 mk_stub 'echo "ERROR: request failed with status 429 Too Many Requests" >&2; exit 1'
 check_e2e "錯誤行上的 429 仍判 RATE_LIMITED" 0 "RATE_LIMITED" "FAILED:"
+
+# --- finding 帳本(2026-12-10) ---
+# 命題: 只有「完成(」路徑寫一列合法 JSON;零查證標 noverify;沒發生的複查(FAILED／RATE_LIMITED)不寫;
+# 可關閉;寫入時清掉超過保留期的列。「多一列」一律看前後列數差,不看檔案存不存在。
+# 多數 stub 的回覆不走 -o(stub 忽略它),所以腳本的 OUT_FILE 是 stub 的 stdout——reply 斷言比的就是它;
+# 正式的 -o 路徑另有「-o 檔路徑」一案。
+FL="$STUB/findings.jsonl"
+FL_HEAD_WANT="$(git rev-parse --verify -q HEAD 2>/dev/null)"   # 腳本在同一個 cwd 取 HEAD;不在 repo 時兩邊都是空字串
+
+mk_stub 'printf "%s\n" "- Required【已讀】 foo.go:1 ledger-ok-marker" "收斂問句:無"; exit 0'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: 正常回覆 → 完成" 0 "完成(" "帳本沒寫成"
+ok "帳本: 正常回覆 → 多一列"                 test "$(( $(fl_n "$FL") - fl0 ))" = 1
+ok "帳本: 每列都是合法 JSON"                 fl_valid "$FL"
+ok "帳本: verify=ok"                         test "$(fl_get "$FL" verify)" = "ok"
+ok "帳本: reply 含 stub 回覆"                test "$(fl_grep_n ledger-ok-marker "$FL")" = 1
+ok "帳本: mode=doc"                          test "$(fl_get "$FL" mode)" = "doc"
+ok "帳本: doc 模式 base=文件路徑"            test "$(fl_get "$FL" base)" = "$STUB_DOC"
+ok "帳本: severity=required"                 test "$(fl_get "$FL" severity)" = "required"
+ok "帳本: round=1"                           test "$(fl_get "$FL" round)" = "1"
+ok "帳本: head=完整 sha(或不在 repo 時空)"   test "$(fl_get "$FL" head)" = "$FL_HEAD_WANT"
+ok "帳本: repo 非空"                         test -n "$(fl_get "$FL" repo)"
+ok "帳本: model 與 effort 非空"              test -n "$(fl_get "$FL" model)" -a -n "$(fl_get "$FL" effort)"
+ok "帳本: 寫完有放鎖(不留 .lock 目錄)"     test ! -e "$FL.lock"
+ok "帳本: ts 是 UTC ISO8601"                 has '^[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$' "$(fl_get "$FL" ts)"
+
+mk_stub 'printf "%s\n" "- Required【推論】 foo.go:1 ledger-noverify-marker" "收斂問句:無"; exit 0'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: 全推論 → 完成(零查證)" 0 "全標【推論】" "FAILED:"
+ok "帳本: 全推論 → 仍多一列"                 test "$(( $(fl_n "$FL") - fl0 ))" = 1
+ok "帳本: 全推論 → verify=noverify"          test "$(fl_get "$FL" verify)" = "noverify"
+
+mk_stub 'echo "半份 review ledger-failed-marker"; exit 3'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: FAILED" 1 "FAILED:" "完成("
+ok "帳本: FAILED → 不寫"                     test "$(( $(fl_n "$FL") - fl0 ))" = 0
+ok "帳本: FAILED 的回覆沒有進帳本"           test "$(fl_grep_n ledger-failed-marker "$FL")" = 0
+
+mk_stub 'echo "You'"'"'ve hit your usage limit." >&2; exit 1'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: RATE_LIMITED" 0 "RATE_LIMITED" "完成("
+ok "帳本: RATE_LIMITED → 不寫"               test "$(( $(fl_n "$FL") - fl0 ))" = 0
+
+mk_stub 'printf "%s\n" "- Required【已讀】 foo.go:1 ledger-off-marker" "收斂問句:無"; exit 0'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS=0 CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: 關閉" 0 "完成(" "帳本沒寫成"
+ok "帳本: CODEX_REVIEW_FINDINGS=0 → 不寫"    test "$(( $(fl_n "$FL") - fl0 ))" = 0
+
+# 保留期: 預先放一列 100 天前、一列昨天的(格式照腳本寫出的列),跑完舊的被清、昨天的與新的都在。
+FLT="$STUB/findings-ttl.jsonl"
+printf '{"ts":"%s","repo":"r","mode":"diff","base":"main","head":"","severity":"required","model":"m","effort":"e","round":1,"verify":"ok","reply":"ledger-old-row"}\n' \
+  "$(date -u -d '-100 days' +%Y-%m-%dT%H:%M:%SZ)" > "$FLT"
+printf '{"ts":"%s","repo":"r","mode":"diff","base":"main","head":"","severity":"required","model":"m","effort":"e","round":1,"verify":"ok","reply":"ledger-recent-row"}\n' \
+  "$(date -u -d '-1 days' +%Y-%m-%dT%H:%M:%SZ)" >> "$FLT"
+mk_stub 'printf "%s\n" "- Required【已讀】 foo.go:1 ledger-ttl-new" "收斂問句:無"; exit 0'
+CODEX_REVIEW_FINDINGS_LOG="$FLT" check_e2e "帳本: 保留期" 0 "完成(" "帳本沒寫成"
+ok "帳本: 100 天前的列被清掉"                test "$(fl_grep_n ledger-old-row "$FLT")" = 0
+ok "帳本: 昨天的列還在"                      test "$(fl_grep_n ledger-recent-row "$FLT")" = 1
+ok "帳本: 新列有寫入"                        test "$(fl_grep_n ledger-ttl-new "$FLT")" = 1
+ok "帳本: 清理後共 2 列"                     test "$(fl_n "$FLT")" = 2
+
+# 跳脫: 雙引號、反斜線、tab、ESC、行中 CR、CRLF 行尾、多行、中文——每列都要能 json.loads,
+# 且 reply 與 stub 的原始輸出逐字相同(CR 被吃掉、反斜線少一層這類靜默變形都會轉紅)。
+printf 'Required【已讀】 say "hi" at C:\\path\\to\\x.go\tTAB \033[0m esc cr\rmid\n第二行 中文 crlf\r\n收斂問句:無\n' > "$STUB/fl-reply.txt"
+mk_stub 'cat "'"$STUB"'/fl-reply.txt"; exit 0'
+fl0="$(fl_n "$FL")"
+CODEX_REVIEW_FINDINGS_LOG="$FL" check_e2e "帳本: 特殊字元回覆" 0 "完成(" "帳本沒寫成"
+ok "帳本: 特殊字元 → 多一列"                 test "$(( $(fl_n "$FL") - fl0 ))" = 1
+ok "帳本: 特殊字元 → 每列可 json.loads"      fl_valid "$FL"
+ok "帳本: 特殊字元 → reply 與原文逐字相同"   fl_reply_eq "$FL" "$STUB/fl-reply.txt"
+
+# 非法 UTF-8(2026-12-10 review 抓到): 0xff、行中截斷與行尾截斷的多位元組序列、overlong、surrogate,
+# 夾著合法的中文與 4 位元組 emoji。帳本每列都要能以 UTF-8【嚴格】解碼後 json.loads,合法字元原樣,
+# fl_valid 的 json.loads(bytes) 以 surrogatepass 解碼、不夠嚴格,另用 fl_strict。
+# 2026-12-11 R1 起非法 UTF-8 的回覆整段不寫(見下方),u8 的判斷表改由 findings_utf8_ok 逐一樣本直接測。
+fl_strict() { python3 -c 'import json,sys; [json.loads(l) for l in open(sys.argv[1], encoding="utf-8", errors="strict")]' "$1" >/dev/null 2>&1; }
+eval "$(sed -n "/^FINDINGS_U8_AWK='/,/^'\$/p;/^findings_utf8_ok()/,/^}\$/p" "$SCRIPT")"
+for fl_u in 'ok ascii' '中文' '\360\237\230\200 emoji' '\364\217\277\277 max' '\340\240\200 e0-min' '\355\237\277 ed-max'; do
+  ok "UTF-8 判斷: 合法 [$fl_u]"   eval "printf '$fl_u\n' | findings_utf8_ok"
+done
+for fl_u in 'bad \377 byte' 'mid \344\270 x' 'tail \344\270' 'overlong \300\257' 'overlong3 \340\237\277' \
+            'surrogate \355\240\200' 'over-max \364\220\200\200' 'f5 \365\200\200\200' 'lone-cont \200'; do
+  ok "UTF-8 判斷: 非法 [$fl_u]"   eval "! printf '$fl_u\n' | findings_utf8_ok"
+done
+FLU="$STUB/findings-utf8.jsonl"
+printf 'Required【已讀】 bad \377 byte\n截斷 \344\270 mid\n尾截 \344\270\n混合 中文 \300\257 overlong \355\240\200 surrogate \360\237\230\200 ok\n收斂問句:無\n' > "$STUB/fl-bad.txt"
+fl_hex() { od -An -v -tx1 "$1" | tr -s ' \n' '  ' ; }   # $1=檔 → 以空白分隔的位元組 hex(一行)
+ok "帳本: 非法 UTF-8 測資真的含 0xff"           has ' ff 20 62 79' "$(fl_hex "$STUB/fl-bad.txt")"
+ok "帳本: 非法 UTF-8 測資的行中截斷"             has ' e4 b8 20 6d' "$(fl_hex "$STUB/fl-bad.txt")"
+ok "帳本: 非法 UTF-8 測資的行尾截斷"             has ' e4 b8 0a' "$(fl_hex "$STUB/fl-bad.txt")"
+mk_stub 'cat "'"$STUB"'/fl-bad.txt"; exit 0'
+CODEX_REVIEW_FINDINGS_LOG="$FLU" check_e2e "帳本: 非法 UTF-8 回覆" 0 "完成(" "帳本沒寫成"
+ok "帳本: 非法 UTF-8 → 寫了一列"             test "$(fl_n "$FLU")" = 1
+ok "帳本: 非法 UTF-8 → 嚴格 UTF-8 解碼可 json.loads" fl_strict "$FLU"
+# 2026-12-11 R1: 遮蔽後不是合法 UTF-8 也算遮蔽失敗(擁有者裁定「遮蔽失敗只存固定欄位」)——
+# 不再以 U+FFFD 修補後照存回覆,改成只有固定欄位、標 redaction=failed。
+ok "帳本: 非法 UTF-8 → redaction=failed"     test "$(fl_get "$FLU" redaction)" = "failed"
+ok "帳本: 非法 UTF-8 → 只剩固定欄位"         test "$(fl_keys "$FLU")" = "locations,redaction,round,severity,ts"
+ok "帳本: 非法 UTF-8 → 回覆文字沒有進帳本"   test "$(fl_grep_f "overlong" "$FLU")" = 0
+
+# --- 帳本寫入前的秘密遮蔽(2026-12-11 R1) ---
+# known-bad 回覆: 各種秘密格式。測資以片段拼接產生(本檔不含完整樣式,ISO hook 與 gitleaks 不會誤擋本檔)。
+# 命題: 帳本裡看不到任何原值、看得到對應的 [REDACTED:<類別>]、一般內容(檔案:行號、中文、sha)原樣保留。
+fl_secret_fixture() {
+  local q16 q36 eq pk
+  q16="QWERTYUIOPASDFGH"; q36="qwertyuiopasdfghjklzxcvbnm0123456789"; eq="="; pk="PRIV""ATE KEY"
+  printf '%s\n' \
+    "- Required【已讀】 foo.go:12 中文說明 sha 242624d0123456789abcdef" \
+    "aws AK""IA${q16} end" \
+    "google AI""za${q36:0:35} end" \
+    "gh gh""p_${q36}AB end" \
+    "db_pass""word ${eq} \"hunter2 with space\" end" \
+    "API_K""EY${eq}'abcdef123456' end" \
+    "tok""en: abc123def456 end" \
+    "\"client_sec""ret\": \"s3cr3tvalue\"," \
+    "Authorization: Bear""er abcdefghijklmnop.qrs end" \
+    "url postgres://admin:pa55""word@db.internal:5432/x end" \
+    "mail someone.name@exa""mple.co.uk end" \
+    "tel 0912-345-678 and 0987654321 end" \
+    "land (02)2345-6789 end" \
+    "intl +886 912 345 678 end" \
+    "-----BEGIN RSA ${pk}-----" \
+    "MIIEowIBAAKCAQEAxyz" \
+    "-----END RSA ${pk}-----" \
+    "jwt ey""JhbGciOiJIUzI1NiJ9.ey""JzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk end" \
+    "env DB_PA""SS=hunter3value end" \
+    "Authorization: Tok""en 9944b09199c62bcf end" \
+    "py headers = {'Authorization': 'Token authsecretA'}" \
+    "json {\"Authorization\": \"Basic authsecretB\"}" \
+    "php 'Authorization' => 'Token authsecretC'," \
+    "js {Authorization: \`Token authsecretD\`}" \
+    "go req.Header.Set(\"Authorization\", \"Token authsecretE\")" \
+    "php \$db['default']['pass""word'] = 'subsecretP';" \
+    "py os.environ[\"API_TOK""EN\"] = \"subsecretQ\"" \
+    "rb config[:secret_k""ey] = \"subsecretR\"" \
+    "esc pass""word = \"exa\\\"ESCSUFFIX9\" end" \
+    "esc2 api_k""ey = 'a\\'ESCSUFFIX8' end" \
+    "bash pass""word='BSLASHVAL7\\'" \
+    "bash2 pass""word='FIRSTVAL5\\' tok""en='SECONDVAL5 with spaces'" \
+    "bash3 pass""word='CLOSEDVAL3' tok""en='BSVAL3\\' end" \
+    "keep3 pass""word='CLOSEDVAL2' KEEPAFTER2 end" \
+    "cat1 pass""word='CATPRE1'\\''CATSUF1' end" \
+    "cat2 pass""word=\"CATPRE2\"'CATSUF2' end" \
+    "cat3 pass""word='CATPRE3'\"CATSUF3\" end" \
+    "cat4 tok""en=\`CATPRE4\`'CATSUF4' end" \
+    "bsl1 pass""word=\\'BSLEAD1 end" \
+    "go2 req.Header.Set(\"Authorization\", \"Token a\"'CATSUF5')" \
+    "au1 Authorization: \\\"AUTHBS1 with space\\\"" \
+    "au2 Authorization: \\'AUTHBS2 with space\\' end" \
+    "au3 h.Set(\"Authorization\", \\\"Token AUTHBS3\\\")" \
+    "ek1 {\\\"Authori""zation\\\": \\\"Token ESCKEY1\\\"}" \
+    "ek2 h.Set(\\\"Authori""zation\\\", \\\"Token ESCKEY2\\\")" \
+    "ek3 {\\\"pass""word\\\": \\\"ESCKEY3 with space\\\"}" \
+    "ek4 {\\\"api_k""ey\\\": \\\"ESCKEY4\\\"}" \
+    "sp1 API K""ey: SEPKEY1" \
+    "sp2 api.k""ey=SEPKEY2" \
+    "sp3 apiK""ey=SEPKEY3" \
+    "sp4 API%5FK""EY=SEPKEY4" \
+    "sp5 api\\u005fk""ey=SEPKEY5" \
+    "sp6 PrIvAtE-K""eY: SEPKEY6" \
+    "norm plain monkey keyring update keepme.go:7 改了 3 處 end" \
+    "wrap pass""word = \"UNTERMVAL6" \
+    "wrap2 pass""word = \"prefix\\\"TAILVALUE41" \
+    "wrap3 pass""word = \"prefix'with spaces TAILVALUE42" \
+    "py2 headers[\"Authorization\"] = \"Token subsecretS\"" \
+    "Authorization: Bas""ic dXNlcjpw" \
+    "X: Basic ""dXNlcjpwYXNzd29yZGxvbmc= end" \
+    "md pass""word: \`bt-secret-val\` end" \
+    "<smtpPass""word>xmlsecretval</smtpPassword>" \
+    "curl -u admin:curlsecret9 https://x end" \
+    "stripe s""k_live_${q16} end" \
+    "slack xo""xb-1234567890-abcdef end" \
+    "pat github_""pat_${q36} end" \
+    "gl glp""at-${q36:0:20} end" \
+    "npm np""m_${q36} end" \
+    "oauth ya""29.${q36:0:20} end" \
+    "openai s""k-proj-${q36} end" \
+    "keep2 disk-usage-monitoring-service.go:12 end" \
+    "-----BEGIN PGP ${pk} BLOCK-----" \
+    "lQOYBGPGPBODY" \
+    "-----END PGP ${pk} BLOCK-----" \
+    "one -----BEGIN EC ${pk}-----MHcCAQEEIONELINE-----END EC ${pk}----- after" \
+    "two -----BEGIN EC ${pk}-----INLINEBODY2-----END EC ${pk}----- then -----BEGIN RSA ${pk}-----" \
+    "RANGEBODY2A" \
+    "RANGEBODY2B" \
+    "-----END RSA ${pk}-----" \
+    "-----BEGIN RSA ${pk}-----" \
+    "RANGEBODY3A" \
+    "-----END RSA ${pk}----- x -----BEGIN EC ${pk}-----" \
+    "RANGEBODY3B" \
+    "-----END EC ${pk}-----" \
+    "after3 keepme3.go:5 end" \
+    "-----BEGIN SSH2 ENCRYPTED ${pk}-----" \
+    "SSH2BODYLEAK" \
+    "-----END SSH2 ENCRYPTED ${pk}-----" \
+    "kw1 db_pw""d=PWDVAL1" \
+    "kw2 my_creden""tial: CREDVAL1" \
+    "kw3 ACCESS K""EY: ACCVAL1" \
+    "kw4 Account""Key=ACCTVAL1" \
+    "收斂問句:無" \
+    "-----BEGIN OPENSSH ${pk}-----" \
+    "b3BlbnNzaC1rZXktdjEAAAA"
+}
+# 原值清單(與上面一一對應);fl_leaks 回傳帳本裡出現幾個原值。最後一個私鑰沒有 END(被截斷)。
+FL_SECRETS=("AK""IAQWERTYUIOPASDFGH" "AI""zaqwertyuiop" "gh""p_qwertyuiop" "hunter2 with space" "abcdef123456" \
+  "abc123def456" "s3cr3tvalue" "abcdefghijklmnop.qrs" "pa55""word" "someone.name@" "0912-345-678" "0987654321" \
+  "2345-6789" "+886 912" "MIIEowIBAAKCAQEAxyz" "ey""JhbGciOiJIUzI1NiJ9" "PRIV""ATE KEY" \
+  "hunter3value" "9944b09199c62bcf" "authsecretA" "authsecretB" "authsecretC" "authsecretD" "authsecretE" "subsecretP" "subsecretQ" "subsecretR" "subsecretS" "ESCSUFFIX9" "ESCSUFFIX8" "BSLASHVAL7" "FIRSTVAL5" "SECONDVAL5" "CLOSEDVAL3" "BSVAL3" "CLOSEDVAL2" "CATPRE1" "CATSUF1" "CATPRE2" "CATSUF2" "CATPRE3" "CATSUF3" "CATPRE4" "CATSUF4" "BSLEAD1" "CATSUF5" "AUTHBS1" "AUTHBS2" "AUTHBS3" "ESCKEY1" "ESCKEY2" "ESCKEY3" "ESCKEY4" "SEPKEY1" "SEPKEY2" "SEPKEY3" "SEPKEY4" "SEPKEY5" "SEPKEY6" "UNTERMVAL6" "TAILVALUE41" "TAILVALUE42" "dXNlcjpw" "dXNlcjpwYXNzd29yZGxvbmc" "bt-secret-val" "xmlsecretval" \
+  "curlsecret9" "s""k_live_QWERTY" "xo""xb-1234567890" "github_""pat_qwerty" "glp""at-qwerty" "np""m_qwerty" \
+  "ya""29.qwerty" "s""k-proj-qwerty" "lQOYBGPGPBODY" "MHcCAQEEIONELINE" "INLINEBODY2" "RANGEBODY2A" "RANGEBODY2B" "RANGEBODY3A" "RANGEBODY3B" "SSH2BODYLEAK" "PWDVAL1" "CREDVAL1" "ACCVAL1" "ACCTVAL1" "b3BlbnNzaC1rZXktdjEAAAA")
+fl_leaks() { local s n=0; for s in "${FL_SECRETS[@]}"; do [ "$(fl_grep_f "$s" "$1")" = 0 ] || n=$((n+1)); done; echo "$n"; }
+fl_secret_fixture > "$STUB/fl-secret.txt"
+ok "遮蔽: known-bad 測資真的含每一個原值"     test "$(fl_leaks "$STUB/fl-secret.txt")" = "${#FL_SECRETS[@]}"
+mk_stub 'cat "'"$STUB"'/fl-secret.txt"; exit 0'
+FLR="$STUB/findings-redact.jsonl"
+CODEX_REVIEW_FINDINGS_LOG="$FLR" check_e2e "遮蔽: known-bad 回覆" 0 "完成(" "帳本沒寫成"
+ok "遮蔽: known-bad → 寫了一列且是合法 JSON" fl_strict "$FLR"
+ok "遮蔽: known-bad → redaction=ok"          test "$(fl_get "$FLR" redaction)" = "ok"
+ok "遮蔽: known-bad → 帳本看不到任何原值"   test "$(fl_leaks "$FLR")" = 0
+for fl_kind in aws-key google-key github-token line token userinfo email phone key-block jwt \
+               google-oauth slack-token gitlab-token npm-token stripe-key api-key; do
+  ok "遮蔽: known-bad → 有 [REDACTED:$fl_kind]" test "$(fl_grep_f "[REDACTED:$fl_kind]" "$FLR")" -ge 1
+done
+ok "遮蔽: known-bad → 一般內容原樣保留"     test "$(fl_grep_f "foo.go:12 中文說明 sha 242624d0123456789abcdef" "$FLR")" = 1
+ok "遮蔽: sk- 有左邊界(檔名裡的 -sk- 不誤遮)" test "$(fl_grep_f "keep2 disk-usage-monitoring-service.go:12 end" "$FLR")" = 1
+# 關鍵字整行遮蔽(擁有者 2026-12-11): 含關鍵字的行整行換掉,同一行的其他內容一併消失(接受的代價)
+ok "遮蔽: 單行私鑰區塊整行遮掉"             test "$(fl_grep_f "----- after" "$FLR")" = 0 -a "$(fl_grep_f "one [REDACTED" "$FLR")" = 0
+ok "遮蔽: 含關鍵字的行整行遮掉"             test "$(fl_grep_f "KEEPAFTER2" "$FLR")" = 0 -a "$(fl_grep_f "keep3" "$FLR")" = 0
+# bash <= 4.2 的替換字串引號行為(senior-reviewer 2026-12-11: ${kw//@/"$sep"} 在 bash 3.2 讓複合關鍵字
+# 全部比對不到)。BASH_COMPAT=42 在 bash 5.x 上重現同一行為,同一份回覆必須仍然零外洩。
+FLR42="$STUB/findings-redact-compat42.jsonl"
+BASH_COMPAT=42 CODEX_REVIEW_FINDINGS_LOG="$FLR42" check_e2e "遮蔽: known-bad 回覆(BASH_COMPAT=42)" 0 "完成(" "帳本沒寫成"
+ok "遮蔽: BASH_COMPAT=42 → 帳本看不到任何原值" test "$(fl_leaks "$FLR42")" = 0
+ok "遮蔽: 私鑰區塊結束後的正常行原樣保留"   test "$(fl_grep_f "after3 keepme3.go:5 end" "$FLR")" = 1
+ok "遮蔽: 不含關鍵字的正常行原樣保留"       test "$(fl_grep_f "norm plain monkey keyring update keepme.go:7 改了 3 處 end" "$FLR")" = 1
+
+# 負控: 把遮蔽呼叫換成 cat(等於拿掉遮蔽),同一份回覆寫進帳本後「看不到原值」的斷言必須轉紅。
+# 證明上面的 fl_leaks=0 是遮蔽造成的,不是測資或斷言本身就看不到原值。
+FL_NOREDACT="$STUB/codex-review-noredact.sh"
+sed 's/red="$(redact_secrets < "$OUT_FILE")"/red="$(cat "$OUT_FILE")"/' "$SCRIPT" > "$FL_NOREDACT"
+ok "遮蔽負控: 突變真的拿掉了遮蔽呼叫"       test "$(grep -c 'red="$(redact_secrets' "$FL_NOREDACT")" = 0 -a "$(grep -c 'red="$(cat "$OUT_FILE")"' "$FL_NOREDACT")" = 1
+FLN="$STUB/findings-noredact.jsonl"
+SCRIPT="$FL_NOREDACT" CODEX_REVIEW_FINDINGS_LOG="$FLN" check_e2e "遮蔽負控: 拿掉遮蔽" 0 "完成(" "帳本沒寫成"
+ok "遮蔽負控: 拿掉遮蔽 → 每一個原值都出現(每條斷言都有鑑別力)" test "$(fl_leaks "$FLN")" = "${#FL_SECRETS[@]}"
+
+# 遮蔽指令失敗: PATH 前面放一支 sed,遇到遮蔽用的樣式(含 REDACTED)就以 2 離開,其餘交給真的 sed。
+# 期望: 仍印 完成(、離開碼 0;帳本只有固定欄位、redaction=failed、locations 有 foo.go:12、看不到任何原值。
+FL_SEDDIR="$STUB/failsed"; mkdir -p "$FL_SEDDIR"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *REDACTED*) exit 2 ;; esac; done\nexec "%s" "$@"\n' "$(command -v sed)" > "$FL_SEDDIR/sed"
+chmod +x "$FL_SEDDIR/sed"
+FLF="$STUB/findings-redactfail.jsonl"
+PATH="$FL_SEDDIR:$PATH" CODEX_REVIEW_FINDINGS_LOG="$FLF" check_e2e "遮蔽失敗: sed 錯誤" 0 "完成(" "帳本沒寫成"
+ok "遮蔽失敗: 寫了一列且是合法 JSON"         fl_strict "$FLF"
+ok "遮蔽失敗: redaction=failed"              test "$(fl_get "$FLF" redaction)" = "failed"
+ok "遮蔽失敗: 只剩固定欄位"                  test "$(fl_keys "$FLF")" = "locations,redaction,round,severity,ts"
+ok "遮蔽失敗: severity 與 round"             test "$(fl_get "$FLF" severity)/$(fl_get "$FLF" round)" = "required/1"
+# 2026-12-11 Codex 第 2 輪: locations 只從遮蔽後的文字抽;遮蔽指令本身失敗時沒有可信的文字 → 空。
+ok "遮蔽失敗: sed 失敗 → locations 是空的"   test "$(fl_get "$FLF" locations)" = "[]"
+ok "遮蔽失敗: 帳本看不到任何原值"           test "$(fl_leaks "$FLF")" = 0
+
+# 遮蔽成功但組 JSON 失敗: PATH 前面放一支 awk,遇到 findings_json_line 的程式(含 redaction)就以 2 離開。
+# 期望: 不寫遮蔽後的回覆以外的任何東西——落到固定欄位列、redaction=failed。
+FL_AWKDIR="$STUB/failawk"; mkdir -p "$FL_AWKDIR"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in *redaction*) exit 2 ;; esac; done\nexec "%s" "$@"\n' "$(command -v awk)" > "$FL_AWKDIR/awk"
+chmod +x "$FL_AWKDIR/awk"
+FLJ="$STUB/findings-jsonfail.jsonl"
+PATH="$FL_AWKDIR:$PATH" CODEX_REVIEW_FINDINGS_LOG="$FLJ" check_e2e "遮蔽後組 JSON 失敗" 0 "完成(" "帳本沒寫成"
+ok "組 JSON 失敗: redaction=failed 且只剩固定欄位" test "$(fl_get "$FLJ" redaction)/$(fl_keys "$FLJ")" = "failed/locations,redaction,round,severity,ts"
+ok "組 JSON 失敗: 帳本看不到任何原值"       test "$(fl_leaks "$FLJ")" = 0
+# locations 的抽取規則(直接測 findings_fixed_line): 賦值、IP:port、無副檔名的值都不抽。
+eval "$(sed -n '/^findings_fixed_line()/,/^}$/p' "$SCRIPT")"
+printf '%s\n' 'see a/b.test.sh:3 token=abc.def/ghi:99 10.0.0.5:6379 abc.def/ghi:98 C:/x/y.py:7' > "$STUB/fl-locs.txt"
+# 遮蔽後非法 UTF-8 → 固定欄位列;值形狀像 檔案:行號 的密碼已被遮蔽,不能出現在 locations(Codex 第 2 輪)
+# 檔案位置放在另一行: 含關鍵字的行會整行遮掉,同一行的位置也會消失
+printf 'bad \377 byte\nsee app/config.php:8\n%s: "build.prod:1234"\n收斂問句:無\n' "pass""word" > "$STUB/fl-pathpw.txt"
+mk_stub 'cat "'"$STUB"'/fl-pathpw.txt"; exit 0'
+FLP="$STUB/findings-pathpw.jsonl"
+CODEX_REVIEW_FINDINGS_LOG="$FLP" check_e2e "locations: 遮蔽後非法 UTF-8" 0 "完成(" "帳本沒寫成"
+ok "locations: 像檔案:行號的密碼不進帳本"   test "$(fl_get "$FLP" redaction)/$(fl_get "$FLP" locations)/$(fl_grep_f build.prod "$FLP")" = "failed/['app/config.php:8']/0"
+ok "locations: 只抽檔案:行號"               test "$(findings_fixed_line T required x < "$STUB/fl-locs.txt")" = '{"ts":"T","severity":"required","round":0,"locations":["a/b.test.sh:3","x/y.py:7"],"redaction":"failed"}'
+
+# 正式路徑: OUT_FILE 是 codex -o 寫的檔(LAST_FILE),不是 stdout。上面的 stub 都不寫 -o、走 stdout 退回
+# 分支,這裡讓 -o 與 stdout 內容不同,帳本 reply 必須等於 -o 的內容。
+FLO="$STUB/findings-ofile.jsonl"
+printf '%s\n' "- Required【已讀】 foo.go:1 ledger-ofile-marker" "收斂問句:無" > "$STUB/fl-ofile-want.txt"
+mk_stub 'o=""; prev=""; for a in "$@"; do [ "$prev" = "-o" ] && o="$a"; prev="$a"; done; [ -n "$o" ] && cat "'"$STUB"'/fl-ofile-want.txt" > "$o"; echo "ledger-stdout-marker"; exit 0'
+CODEX_REVIEW_FINDINGS_LOG="$FLO" check_e2e "帳本: -o 檔路徑" 0 "完成(" "帳本沒寫成"
+ok "帳本: -o 檔 → 寫了一列"                  test "$(fl_n "$FLO")" = 1
+ok "帳本: -o 檔 → reply 等於 -o 的內容"      fl_reply_eq "$FLO" "$STUB/fl-ofile-want.txt"
+ok "帳本: -o 檔 → stdout 的內容沒有進帳本"   test "$(fl_grep_n ledger-stdout-marker "$FLO")" = 0
+
+# 陳舊鎖拿不掉(2026-12-10 review 抓到): 鎖目錄 mtime 3 分鐘前(陳舊)但裡面有檔、rmdir 失敗。舊寫法在陳舊
+# 分支不檢查期限也不 sleep,永遠空轉。期望: 10 秒期限內放棄這一列、印注意、離開碼 0、完成( 照印。
+# 外層 timeout 60 防測試本身卡死(卡死時 rc=124)。
+FLS="$STUB/findings-stale.jsonl"
+mkdir -p "$FLS.lock"; : > "$FLS.lock/held"; touch -d '-3 minutes' "$FLS.lock"
+mk_stub 'printf "%s\n" "- Required【已讀】 foo.go:1 ledger-stale-marker" "收斂問句:無"; exit 0'
+fls_t0="$(date +%s)"
+O="$(PATH="$STUB:$PATH" CODEX_REVIEW_STATE="$STUB/state-stale" CODEX_REVIEW_LOG="$STUB/usage.tsv" CODEX_REVIEW_FINDINGS_LOG="$FLS" \
+  timeout 60 bash "$SCRIPT" --doc "$STUB_DOC" --kind spec --severity required 2>&1)"; fls_rc=$?
+fls_dt=$(( $(date +%s) - fls_t0 ))
+ok "帳本: 陳舊鎖拿不掉 → 離開碼 0(不是 timeout 的 124)" test "$fls_rc" = 0
+ok "帳本: 陳舊鎖拿不掉 → 40 秒內結束"        test "$fls_dt" -lt 40
+ok "帳本: 陳舊鎖拿不掉 → 完成( 照印"         has '完成(' "$O"
+ok "帳本: 陳舊鎖拿不掉 → 印注意"             has '帳本沒寫成' "$O"
+ok "帳本: 陳舊鎖拿不掉 → 帳本沒多列"         test "$(fl_n "$FLS")" = 0
+rm -rf "$STUB/findings-stale.jsonl.lock"
 
 # --- 成本治理: 純函式(2026-08-24 新增) ---
 # 直接抽腳本裡的函式本體來測,不另抄一份以免 drift(同 is_rate_limited 的做法)。
@@ -877,8 +1211,12 @@ lf_ran_unmarked() { [ -n "$(lf_done "$1")" ] && ! lf_marked "$1"; }
 lf_clean() { lf_ran_unmarked "$1" && ! lf_header "$1"; }   # 跑完,且完成行與警示塊都沒有啟動失敗警示
 
 # (a) 真實形狀的失敗 item → 被偵測,且完成那一行同行就標出「全為推論」
-lf_item "$LF_ERR" -1 failed | lf_events; O="$(lf_run)"
+lf_item "$LF_ERR" -1 failed | lf_events; O="$(CODEX_REVIEW_FINDINGS_LOG="$LF/findings.jsonl" lf_run)"
 ok "(a) 啟動失敗 → 完成行同行標警示"      lf_marked "$O"
+# finding 帳本(2026-12-10): shell 全部啟動失敗仍寫一列,標 noverify。回覆是【已讀】(內容式判定不觸發),
+# 所以 noverify 只可能來自 SHELL_ALL_FAILED 這條結構化訊號。
+ok "(a) 帳本: 全部啟動失敗 → 寫一列"      test "$(fl_n "$LF/findings.jsonl")" = 1
+ok "(a) 帳本: 全部啟動失敗 → verify=noverify" test "$(fl_get "$LF/findings.jsonl" verify)" = "noverify"
 ok "(a) 完成行寫出次數與「全為推論」"     test "$(lf_done "$O" | grep -c '啟動失敗 1 次、沒有任何一次正常啟動,本輪結論全為推論')" -eq 1
 ok "(a) 獨立警示塊在場"                   lf_header "$O"
 ok "(a) 警示塊帶錯誤類型"                 has 'helper_unknown_error: setup refresh had errors' "$O"

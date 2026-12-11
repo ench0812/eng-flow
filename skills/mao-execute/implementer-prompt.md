@@ -51,6 +51,7 @@ Return an object matching:
 - `status`: DONE | DONE_WITH_CONCERNS | NEEDS_CONTEXT | BLOCKED
 - `summary`: what you implemented (or attempted)
 - `testResults`: test output / pass-fail; for new behavior or a bug fix, also an excerpt of the RED-stage failure showing expected vs actual (an unrelated exception, import or compile error is not RED evidence). If the task adds a checker, comparison script or gate, also show it firing on one known-bad input per error class it claims to catch, and refusing or reporting inconclusive when a required input is missing
+- `acceptanceEvidence`: one entry per acceptance criterion, `{criterion, source, evidence, status}`. `source` is exactly one of `owner` (the owner's own words), `issue` (a passage of the issue or one of its comments), `spec` (a spec section), `agent` (you derived it). `evidence` names the command and its exit code, a RED excerpt or negative-control result, or the path of a log, screenshot or request/response file — never just "pass". `status` is `pass`, `fail` or `not-verified`; only `not-verified` may leave `evidence` empty. The orchestrator copies these entries verbatim into the PR description's table (mao-execute *Handling Implementer Status*)
 - `filesChanged`: string[]
 - `concerns`: string (required if DONE_WITH_CONCERNS — what you are unsure about, or what turned out to fall outside the task's intent)
 - `blockerDescription`: string (required if BLOCKED or NEEDS_CONTEXT — what is missing)

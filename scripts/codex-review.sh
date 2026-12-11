@@ -8,7 +8,8 @@
 #   doc 模式(--doc + --kind): 規劃設計階段的共議(co-design)。對 mao-brainstorm 的
 #        design spec 或 mao-plan 的 implementation plan 跑一次共同設計諮詢;多輪收斂
 #        狀態由呼叫端維護在文件尾端「## Cross-Check Log」小節。
-#   兩者皆唯讀,腳本不改 repo 內任何檔(狀態與遙測只寫 $CODEX_REVIEW_STATE / $CODEX_REVIEW_LOG)。
+#   兩者皆唯讀,腳本不改 repo 內任何檔(狀態與遙測只寫 $CODEX_REVIEW_STATE / $CODEX_REVIEW_LOG,
+#   finding 帳本只寫 $CODEX_REVIEW_FINDINGS_LOG,見「成本治理」第 6 點)。
 #
 # 收斂機制:
 #   每次諮詢的 prompt 都要求 codex 在回覆末尾附單獨一行「收斂問句:<最關鍵的一個未決問題>」
@@ -162,6 +163,27 @@
 #      (實測未快取 input 4,929 → 863)。【預設關閉】: 快取窗口實測只有數十秒,真實 review
 #      節奏落在窗口外時 resume 反而更貴。CODEX_REVIEW_RESUME=1 開啟。去重不受此開關影響。
 #      ★ resume 只讓【歷史】變 cached,新訊息永遠全價 ⇒ resume 輪一定要送 delta,不能送全文。
+#   6. finding 帳本(2026-12-10 新增) — 每次走到 `完成(…)` 收尾,把 codex 的回覆全文連同 metadata
+#      附加一列 JSON 到 $CODEX_REVIEW_FINDINGS_LOG(預設 ~/.claude/cache/codex-review-findings.jsonl),
+#      供每週挖「同一形狀的 finding 在不同 PR 重複出現」。只有 `完成(…)` 寫;RATE_LIMITED、FAILED、
+#      SKIP_DEDUP、TOO_LARGE 都不寫(複查沒發生)。零查證(OK_NOVERIFY: shell 全部啟動失敗,或發現行
+#      全標【推論】)照寫但 verify=noverify,不得當成已查證的 finding 挖。
+#      欄位: ts(UTC ISO8601)、repo、mode(diff|doc)、base(diff 模式為 --base;doc 模式為 --doc 的
+#      文件路徑)、head(git rev-parse HEAD 完整 sha,不在 repo 時為空字串)、severity、model、effort、
+#      round(數字)、verify(ok|noverify)、redaction(ok)、reply(【遮蔽後】的回覆全文;中文原樣保存,
+#      控制字元依 JSON 跳脫)。
+#      秘密遮蔽(2026-12-11,擁有者裁定「存，但寫入前遮蔽秘密，遮蔽失敗只存固定欄位」): 回覆寫入前先過
+#      redact_secrets: 含秘密關鍵字(password、token、secret、api key、authorization 等,不分大小寫)的行
+#      整行換成 [REDACTED:line](擁有者 2026-12-11 裁定「一行只要出現關鍵字就整行遮掉」);私鑰區塊、雲端
+#      金鑰(AWS/Google/GitHub/GitLab/Slack/Stripe/npm/sk-)、JWT、Bearer/Basic token、URL 帳密、email、
+#      電話依格式換成 [REDACTED:<類別>]。遮蔽失敗(指令錯誤、
+#      結果不是合法 UTF-8)時該列只有 ts、severity、round、locations(回覆裡的 檔案:行號)與
+#      redaction=failed,不寫回覆與其他自由文字。遮蔽是規則式、一定會漏,所以搭配下面的 0600 與 90 天清除。
+#      環境變數: CODEX_REVIEW_FINDINGS=0 關閉;CODEX_REVIEW_FINDINGS_LOG 覆寫路徑;
+#      CODEX_REVIEW_FINDINGS_TTL_DAYS 保留天數(預設 90,0=不清),每次寫入時順手清掉超過期限的列。
+#      回覆可能含程式碼片段(遮蔽漏掉的秘密也在內): 只放本機 cache(檔案 0600、新建的父目錄 0700),
+#      不進 git、不上傳。
+#      寫帳本是盡力而為: 任何失敗只在 stderr 印一行注意,不改變離開碼與 `完成(` 那一行。
 #
 # 用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>]
 #        bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard]
@@ -271,6 +293,10 @@ CODEX_RESUME_TTL="${CODEX_RESUME_TTL:-30}"        # 秒。上界由上面的實�
 CODEX_WARN_CHARS="${CODEX_WARN_CHARS:-60000}"     # 軟性大小警示(硬守門是 1M,實務上等於沒有)
 CODEX_ROUND_RESET="${CODEX_ROUND_RESET:-21600}"  # 秒。距上次諮詢超過這個間隔就視為新的一輪 review,輪數歸零(預設 6 小時)
 CODEX_REVIEW_STATE_TTL_DAYS="${CODEX_REVIEW_STATE_TTL_DAYS:-7}"  # payload 快照保留天數,0=不清理
+# finding 帳本(說明見檔頭「成本治理」第 6 點與 record_findings)
+CODEX_REVIEW_FINDINGS="${CODEX_REVIEW_FINDINGS:-1}"   # 0=不寫帳本
+CODEX_REVIEW_FINDINGS_LOG="${CODEX_REVIEW_FINDINGS_LOG:-$HOME/.claude/cache/codex-review-findings.jsonl}"
+CODEX_REVIEW_FINDINGS_TTL_DAYS="${CODEX_REVIEW_FINDINGS_TTL_DAYS:-90}"  # 帳本保留天數,0=不清理
 
 # diff 模式排除清單: 只排除【建置產物】—— 它們佔 diff 體積但幾乎不帶 review 價值。
 # 測試檔【刻意不排除】(prompt 第一軸就含測試覆蓋)。
@@ -607,6 +633,285 @@ persist_ledger() {
   else
     rm -f "$tmp" 2>/dev/null || true
   fi
+}
+
+# --- finding 帳本(2026-12-10 新增;用途、欄位與環境變數見檔頭「成本治理」第 6 點) ---
+# 一列 JSON 的組裝。本腳本刻意不依賴 jq/python(見 jnum 與 shell 失敗偵測的註解),跳脫由 awk 自己做:
+#  - LC_ALL=C 逐位元組處理: UTF-8 多位元組字元(中文)的每個位元組都 >= 0x80,不是 JSON 必須跳脫的
+#    字元,原樣通過 → 中文原樣保存;也避免 locale 不同時 index/substr 在無效序列上表現不一。
+#  - 不用 gsub: 取代字串裡的反斜線在 gawk/mawk/BWK awk 之間解讀不一,改用 index()+substr() 的
+#    字面取代(lit),沒有 regex、也沒有取代字串的跳脫層。
+#  - 不用 awk -v 傳值: -v 會解讀值裡的反斜線跳脫序列(repo 路徑、分支名含 \ 就被改寫),改讀 ENVIRON。
+#  - NUL 位元組 awk 處理不了,先 tr -d 掉(codex 的文字回覆不會有 NUL);其餘 0x01-0x1f 依 JSON 跳脫,
+#    \ " tab CR 用短形式,其他用 \u00XX。
+#  - 換行: awk 以行為記錄,記錄之間接回 \n;最後一行有沒有結尾換行不保留(對挖 finding 沒有意義)。
+#  - -v BINMODE=3: MSYS/Git Bash 的 gawk 預設以文字模式讀,會把行尾的 CR 吃掉(實測 'a\rb\r\n' 讀成
+#    長度 3);BINMODE=3 讓 CR 原樣進來再跳脫成 \r。其他 awk 沒有這個內建變數,只是多一個沒用到的變數。
+# metadata 由環境變數 FJ_* 給;round 由呼叫端保證是數字(輸出成 JSON number)。
+# u8() 另放在 FINDINGS_U8_AWK: findings_json_line 用它修補 metadata,findings_utf8_ok 用它判斷遮蔽後的回覆
+# 是不是合法 UTF-8(2026-12-11 R1),兩邊共用同一張判斷表,不各抄一份。
+FINDINGS_U8_AWK='
+    BEGIN { for (i = 1; i < 256; i++) ORD[sprintf("%c", i)] = i }
+    # 非法 UTF-8 位元組 → �(JSON 跳脫,2026-12-10 review 抓到): 回覆含 0xff、截斷的多位元組序列時,
+    # 原樣寫出的列不是合法 UTF-8,每週挖礦以 UTF-8 嚴格讀整檔會直接失敗。依 RFC 3629 驗證: 拒絕 overlong
+    # (C0/C1、E0 後 <A0、F0 後 <90)、surrogate(ED 後 >9F)、超過 U+10FFFF(F4 後 >8F、F5 以上)。
+    # 不合法時只替換開頭那一個位元組,從下一個位元組重新判斷(後面殘留的接續位元組各自也會被替換)。
+    # 只在遇到非法位元組時才串接,合法輸入原樣回傳——中文回覆不會因逐字串接變成 O(n^2)。
+    # 輸入是 esc() 之後的字串: esc 只把 ASCII 換成 ASCII,不影響多位元組序列的判斷。
+    function u8(s,   n, i, k, b, b2, need, lo, hi, out, st, good) {
+      n = length(s); out = ""; st = 1; i = 1
+      while (i <= n) {
+        b = ORD[substr(s, i, 1)]
+        if (b < 128) { i++; continue }
+        need = 0; lo = 128; hi = 191
+        if (b >= 194 && b <= 223) need = 1
+        else if (b == 224) { need = 2; lo = 160 }
+        else if (b == 237) { need = 2; hi = 159 }
+        else if (b >= 225 && b <= 239) need = 2
+        else if (b == 240) { need = 3; lo = 144 }
+        else if (b >= 241 && b <= 243) need = 3
+        else if (b == 244) { need = 3; hi = 143 }
+        good = (need > 0 && i + need <= n)
+        for (k = 1; good && k <= need; k++) {
+          b2 = ORD[substr(s, i + k, 1)]
+          if (k == 1) { if (b2 < lo || b2 > hi) good = 0 }
+          else if (b2 < 128 || b2 > 191) good = 0
+        }
+        if (good) { i += need + 1; continue }
+        out = out substr(s, st, i - st) "\\ufffd"; i++; st = i
+      }
+      return (st == 1) ? s : out substr(s, st)
+    }
+'
+findings_json_line() {  # stdin=遮蔽後的回覆 → stdout 一列 JSON(不含結尾換行以外的東西)
+  tr -d '\000' | LC_ALL=C awk -v BINMODE=3 "$FINDINGS_U8_AWK"'
+    function j(s) { return u8(esc(s)) }
+    function lit(s, from, to,   out, i) {
+      out = ""
+      while ((i = index(s, from)) > 0) { out = out substr(s, 1, i - 1) to; s = substr(s, i + length(from)) }
+      return out s
+    }
+    function esc(s,   i, c) {
+      s = lit(s, "\\", "\\\\"); s = lit(s, "\"", "\\\"")
+      s = lit(s, "\t", "\\t");  s = lit(s, "\r", "\\r"); s = lit(s, "\n", "\\n")
+      for (i = 1; i < 32; i++) {
+        c = sprintf("%c", i)
+        if (index(s, c) > 0) s = lit(s, c, sprintf("\\u%04x", i))
+      }
+      return s
+    }
+    { reply = reply (NR > 1 ? "\\n" : "") j($0) }
+    END {
+      printf "{\"ts\":\"%s\",\"repo\":\"%s\",\"mode\":\"%s\",\"base\":\"%s\",\"head\":\"%s\",\"severity\":\"%s\",\"model\":\"%s\",\"effort\":\"%s\",\"round\":%s,\"verify\":\"%s\",\"redaction\":\"ok\",\"reply\":\"%s\"}\n", \
+        j(ENVIRON["FJ_TS"]), j(ENVIRON["FJ_REPO"]), j(ENVIRON["FJ_MODE"]), j(ENVIRON["FJ_BASE"]), \
+        j(ENVIRON["FJ_HEAD"]), j(ENVIRON["FJ_SEV"]), j(ENVIRON["FJ_MODEL"]), j(ENVIRON["FJ_EFFORT"]), \
+        ENVIRON["FJ_ROUND"], j(ENVIRON["FJ_VERIFY"]), reply
+    }'
+}
+
+# --- 寫入帳本前的秘密遮蔽(2026-12-11 R1;擁有者在項目 427 裁定「存，但寫入前遮蔽秘密，遮蔽失敗只存固定欄位」) ---
+# codex 的回覆會引用 diff 片段,diff 裡若有 token、密碼、金鑰,原樣存進帳本就是把 secrets 寫進一份會被
+# 每週挖礦讀取的檔案(全域安全鐵律 2)。eng-flow 既有的 hooks/iso-secret-lib.sh 只「偵測」(回報有沒有),
+# 不「替換」,所以這裡另寫一個規則式遮蔽;金鑰樣式與該函式庫第 2 層對齊,另加關鍵字整行遮蔽、URL 帳密、
+# email、電話。
+# 【規則式一定會漏】(沒見過的金鑰格式、拆成兩行的值、不含關鍵字的秘密),所以帳本另以 0600 與 90 天
+# 清除兜底;遮蔽是縮小外洩面,不是保證。寧可多遮: 誤遮只讓挖礦少看到一點內容,漏遮收不回來。
+# 【關鍵字整行遮蔽】(擁有者 2026-12-11 項目 427 裁定「一行只要出現關鍵字就整行遮掉」): 一行只要出現
+# 任一秘密關鍵字(pass(含 password/passwd/passphrase)、pwd、secret、token、credential、authorization、
+# api／access／private／account／shared access + key),不分大小寫、不管前後是什麼字元,整行換成
+# [REDACTED:line]。不解析鍵名或值的引號——逐條判斷引號邊界連續六輪都被找到新的外洩變形(反斜線結尾、
+# 未閉合、同行多賦值、引號拼接、反斜線開頭、鍵名跳脫的 JSON)。複合關鍵字(api key 等)兩段之間允許
+# 0～3 個非英數字元(api key、api.key、API_KEY、apiKey)或一個 URL／\u 編碼的字元(API%5FKEY,以及
+# api 與 key 之間是 \u 加四位十六進位的底線)。
+# 代價: 含 passed、tokens、bypass 這類字的正常行也整行遮掉,已接受。
+# 實作: 單一 sed -E,LC_ALL=C 逐位元組比對。樣式全是 ASCII;值的字元類只在 ASCII 字元處停,而 UTF-8
+# 接續位元組都 >= 0x80,所以替換不會切斷多位元組序列——輸入合法,輸出就合法;整行替換本來就不會切斷。
+# 關鍵字不分大小寫: BSD sed 沒有 I 旗標,由 _redact_ci 展開成 [Pp][Aa]... 的字元類。
+# 私鑰區塊(順序固定,2026-12-11 Codex 最後一輪: 單行區塊整行替換會吃掉同一行後面另一把私鑰的 BEGIN,
+# 範圍規則認不到開頭,跨行內文外洩):
+#   1. 同一行從第一個 BEGIN 到最後一個 END 換成內部標記 [REDACTED:key-inline];後面沒閉合的 BEGIN 留著。
+#   2. 這一行若仍有 END 出現在某個 BEGIN 之前(-----END A----- x -----BEGIN C-----,上一把的結尾接著下一把
+#      的開頭),刪掉這一行所有 END: 否則範圍規則在這一行就結束,C 的內文外洩。刪掉後這一行只剩沒閉合的
+#      BEGIN,範圍繼續(或從這一行開始)到下一個 END 行。
+#   3. 範圍規則: 從 BEGIN 行到 END 行每行換成 [REDACTED:key-block];沒有 END(被截斷)就一路遮到結尾。
+#   4. 仍含 [REDACTED:key-inline] 的行(原本含 PRIVATE KEY 關鍵字)整行換成 [REDACTED:line]。
+# 這些都必須在關鍵字規則之前: BEGIN 行含 PRIVATE KEY,先被整行遮掉的話區塊範圍就認不到開頭。
+# 類型名稱允許數字(SSH2 ENCRYPTED、TSS2),否則 BEGIN/END 只被關鍵字規則整行遮掉、內文外洩。
+# 電話樣式用「前後不是英數字」當邊界,相鄰兩個號碼共用一個邊界字元時第一遍
+# 只換得到前一個,所以電話規則跑兩遍。
+# 標記本身不含關鍵字([REDACTED:line]、[REDACTED:key-block]、[REDACTED:key-inline]),不會被關鍵字規則再改寫。
+_redact_ci() {  # $1=只含小寫字母與 ERE 符號的樣式 → 每個字母展開成 [xX]
+  # 整串只呼叫一次 tr(2026-12-11 審查: 逐字母 $(printf|tr) 在 Windows 上約 240 次 fork、每輪多 4 秒)。
+  local s="$1" up out="" c i
+  up="$(printf '%s' "$s" | tr a-z A-Z)" || return 1
+  for (( i = 0; i < ${#s}; i++ )); do
+    c="${s:i:1}"
+    case "$c" in [a-z]) out="$out[$c${up:i:1}]" ;; *) out="$out$c" ;; esac
+  done
+  printf '%s' "$out"
+}
+redact_secrets() {  # stdin=回覆 → stdout=遮蔽後;非零離開碼=遮蔽失敗(呼叫端改寫只有固定欄位的列)
+  local kw sep nb tel_mobile tel_land tel_intl
+  # pass 涵蓋 password／passwd／passphrase 與 DB_PASS、SMTP_PASS(也會遮到 passed、bypass,寧可多遮)。
+  # 樣式裡的 @ 是複合關鍵字兩段之間的分隔佔位,_redact_ci 之後才換成 $sep(sep 含大小寫字母的字元類,
+  # 不能交給 _redact_ci 展開)。
+  kw="$(_redact_ci 'pass|pwd|secret|token|credential|authorization|api@key|access@key|private@key|account@key')" || return 1
+  [ -n "$kw" ] || return 1
+  sep='([^0-9A-Za-z]{0,3}|%[0-9A-Fa-f]{2}|\\[uU]00[0-9A-Fa-f]{2})'
+  # 用前後綴串接換掉每個 @,不用 ${kw//@/...}: 替換字串的引號處理跨版本不一致(bash <= 4.2 會把引號
+  # 留在結果裡,複合關鍵字全部比對不到;5.2 的 patsub_replacement 又會改寫未加引號的 & 與 \)。
+  while :; do
+    case "$kw" in *@*) kw="${kw%%@*}$sep${kw#*@}" ;; *) break ;; esac
+  done
+  # fail-closed 自檢: 組好的樣式必須把每一類關鍵字整行遮掉。bash 版本、sed 實作(GNU/BSD/busybox)
+  # 或樣式組裝有任何差異讓比對失手,就回非零,呼叫端改寫只有固定欄位的列,不寫回覆。
+  [ "$(printf 'x pAsS y\nAPI_KEY=v\nprivate key: v\nAccountKey=v\naccess.key v\nmy_credential v\nAuthorization: v\n' \
+    | LC_ALL=C sed -E "s/.*($kw).*/[REDACTED:line]/" | LC_ALL=C sort -u)" = '[REDACTED:line]' ] || return 1
+  nb='(^|[^0-9A-Za-z])'
+  tel_mobile="${nb}09[0-9]{2}[- ]?[0-9]{3}[- ]?[0-9]{3}([^0-9A-Za-z]|\$)"
+  tel_land="${nb}\\(?0[2-8]\\)?[- ]?[0-9]{3,4}[- ]?[0-9]{4}([^0-9A-Za-z]|\$)"
+  tel_intl='\+[0-9]{1,3}[- ]?[0-9]{1,4}[- ]?[0-9]{3,4}[- ]?[0-9]{3,4}'
+  LC_ALL=C sed -E \
+    -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----.*-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/[REDACTED:key-inline]/' \
+    -e '/-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----.*-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/s/-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----//g' \
+    -e '/-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/,/-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----/s/.*/[REDACTED:key-block]/' \
+    -e 's/.*\[REDACTED:key-inline\].*/[REDACTED:line]/' \
+    -e "s/.*($kw).*/[REDACTED:line]/" \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/[REDACTED:aws-key]/g' \
+    -e 's/AIza[0-9A-Za-z_-]{35}/[REDACTED:google-key]/g' \
+    -e 's/ya29\.[0-9A-Za-z_-]{20,}/[REDACTED:google-oauth]/g' \
+    -e 's/xox[baprs]-[0-9A-Za-z-]{10,}/[REDACTED:slack-token]/g' \
+    -e 's/gh[pousr]_[0-9A-Za-z]{36,}/[REDACTED:github-token]/g' \
+    -e 's/github_pat_[0-9A-Za-z_]{20,}/[REDACTED:github-token]/g' \
+    -e 's/glpat-[0-9A-Za-z_-]{20,}/[REDACTED:gitlab-token]/g' \
+    -e 's/npm_[0-9A-Za-z]{36}/[REDACTED:npm-token]/g' \
+    -e 's/[sr]k_(live|test)_[0-9A-Za-z]{16,}/[REDACTED:stripe-key]/g' \
+    -e 's/(^|[^0-9A-Za-z])sk-[0-9A-Za-z_-]{20,}/\1[REDACTED:api-key]/g' \
+    -e 's/eyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}/[REDACTED:jwt]/g' \
+    -e 's#([Bb]earer)[[:blank:]]+[0-9A-Za-z._~+/=-]{8,}#\1 [REDACTED:token]#g' \
+    -e 's#([Bb]asic)[[:blank:]]+[0-9A-Za-z+/]{16,}={0,2}#\1 [REDACTED:token]#g' \
+    -e 's#([A-Za-z][0-9A-Za-z+.-]*://)[^/[:space:]:@]+:[^/[:space:]@]+@#\1[REDACTED:userinfo]@#g' \
+    -e 's#(^|[[:blank:]])(-u|--user)[[:blank:]]+[^[:space:]:]+:[^[:space:]]+#\1\2 [REDACTED:userinfo]#g' \
+    -e 's/[0-9A-Za-z._%+-]+@[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*\.[A-Za-z]{2,}/[REDACTED:email]/g' \
+    -e "s/$tel_mobile/\\1[REDACTED:phone]\\2/g" -e "s/$tel_mobile/\\1[REDACTED:phone]\\2/g" \
+    -e "s/$tel_land/\\1[REDACTED:phone]\\2/g" -e "s/$tel_land/\\1[REDACTED:phone]\\2/g" \
+    -e "s/$tel_intl/[REDACTED:phone]/g"
+}
+findings_utf8_ok() {  # stdin → 離開碼 0=整段都是合法 UTF-8(u8 不改動任何一行)
+  LC_ALL=C awk -v BINMODE=3 "$FINDINGS_U8_AWK"'
+    u8($0) != $0 { bad = 1; exit }
+    END { exit bad }'
+}
+# 遮蔽失敗時寫的列: 只有固定欄位(時間、嚴重度、輪數、檔案:行號),不含回覆、repo、base 等任何自由文字。
+# 檔案:行號從 stdin 抽,呼叫端給的是【遮蔽後】的文字(遮蔽指令本身失敗時給空的,locations 就是 [])。
+# 不從原回覆抽: 密碼值剛好長得像 檔案:行號(例如 build.prod:1234)時會原樣進帳本(2026-12-11 Codex
+# 第 2 輪)。遮蔽後仍殘留的這類字串,成功路徑本來就整段寫進 reply,外洩面沒有變大。
+# 字元類只有 ASCII 英數與 _ . / -,不含 @ 與引號,值不需要 JSON 跳脫;最多 50 個、去重。
+# 先依空白切成字詞,丟掉含 @、:// 或 = 的字詞——那是連線字串、URL(user:pass@host:port)或賦值
+# (token=a.b/c:9),不是檔案位置。檔案部分的最後一段必須有字母開頭的副檔名(foo.go:12、a/b.test.sh:3),
+# 所以 10.0.0.5:6379 這類 IP:port 與 abc.def/ghi:99 這類值抽不出來。殘餘: 主機名剛好像副檔名
+# (db.internal:5432)仍會被抽出;那是位址不是秘密,且整列另受 0600 與 90 天保護。
+findings_fixed_line() {  # $1=ts $2=severity $3=round;stdin=遮蔽後的回覆(可為空)
+  local locs
+  locs="$(LC_ALL=C tr -s '[:space:]' '\n' 2>/dev/null | LC_ALL=C grep -av -e '@' -e '://' -e '=' \
+    | LC_ALL=C grep -aoE '[0-9A-Za-z_][0-9A-Za-z_./-]*\.[A-Za-z][0-9A-Za-z]*:[0-9]+' 2>/dev/null \
+    | LC_ALL=C awk '!seen[$0]++ && n < 50 { printf "%s\"%s\"", (n++ ? "," : ""), $0 }')" || locs=""
+  case "$2" in critical|required|optional|nit|fyi) ;; *) set -- "$1" "" "$3" ;; esac
+  case "$3" in ''|*[!0-9]*) set -- "$1" "$2" 0 ;; esac
+  printf '{"ts":"%s","severity":"%s","round":%s,"locations":[%s],"redaction":"failed"}\n' "$1" "$2" "$3" "$locs"
+}
+
+# 附加一列到帳本,順手清掉超過保留期的列。呼叫端一律以 `( record_findings … ) 2>/dev/null || 注意`
+# 在 subshell 跑: 這裡任何失敗(含 set -u 的未定義變數)都只結束 subshell,不影響離開碼與後續輸出。
+#
+# 【並發】兩個 session 同時寫時,不能弄壞或吃掉別人的列。改寫(清過期列)與附加在同一把鎖內完成:
+#   - 鎖 = mkdir "$LOG.lock"(mkdir 是原子的,只有一個人建得成)。拿不到就等,上限 10 秒,
+#     逾時放棄這一列(印注意),【不在沒鎖的情況下寫】——寧可少記自己這一列,也不冒險吃掉別人的。
+#   - 持鎖期間讀整份帳本 → 寫同目錄 tmp(mktemp,0600)→ mv 蓋回。同目錄 rename 是原子的,
+#     沒拿鎖的讀者(每週挖礦)只會看到舊檔或新檔,不會看到寫到一半的檔(理由同 persist_ledger)。
+#   - 陳舊鎖: 持有者被 kill -9 或主機當機時 rmdir 沒機會跑。正常持鎖是毫秒級,鎖目錄 mtime 超過
+#     2 分鐘就視為陳舊、rmdir 後重搶;rmdir 不掉(目錄裡有檔、被握住)就照常等,同受 10 秒期限約束。殘餘缺口(已知、刻意不補): 兩個等待者同時判定陳舊時,後 rmdir
+#     的那個可能刪掉先搶到者剛建的新鎖;這要「持有者死掉」加上「兩個 session 在同一個毫秒窗口重搶」
+#     同時發生,代價是最壞情況下丟掉其中一列,不會讓檔案變成無效 JSON(仍是整檔 rename)。
+# 【權限】帳本 0600;父目錄不存在時才建立並設 0700——不 chmod 既有的 ~/.claude/cache(那裡有別的東西)。
+#   chmod 在 Windows/MSYS 的 NTFS 上是 no-op(同 persist_ledger 的註解),那裡靠 profile 目錄本身的 ACL。
+# 【保留期】TTL 天數換算成 UTC ISO8601 截止字串,與每列開頭的 "ts" 逐字比較(同格式字串的字典序=時序)。
+#   date 兩種語法(GNU -d @秒、BSD -r 秒)都不支援時只是不清,不算失敗;ts 讀不出來的列保留(看不懂就不刪)。
+record_findings() {  # $1=verify(ok|noverify)。回覆讀 $OUT_FILE(正常路徑就是 -o 的 $LAST_FILE)
+  local log dir lock tmp line base head round cutoff now deadline ts red
+  log="${CODEX_REVIEW_FINDINGS_LOG:-}"
+  [ -n "$log" ] || return 1
+  [ -f "${OUT_FILE:-}" ] || return 1
+  dir="$(dirname "$log")"
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir" || return 1
+    chmod 700 "$dir" 2>/dev/null || true
+  fi
+  # base: diff 模式是 --base;doc 模式沒有 base,填 --doc 的文件路徑(同一份文件的多輪才挖得到一起)。
+  base="${BASE:-}"; [ "${MODE_NAME:-}" = "doc" ] && base="${DOC:-}"
+  head="$(git -C "${REPO_ROOT:-.}" rev-parse --verify -q HEAD 2>/dev/null)" || head=""
+  round="${ROUND_NO:-0}"; case "$round" in ''|*[!0-9]*) round=0 ;; esac
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  # 遮蔽(2026-12-11 R1): 回覆一律先過 redact_secrets 才進 JSON。遮蔽失敗(sed 非零、或結果不是合法
+  # UTF-8——含回覆本身就有非法位元組的情況)時不寫任何自由文字,只寫固定欄位並標 redaction=failed。
+  # 遮蔽後的內容只放在變數裡、經管線交給 findings_json_line,不落成暫存檔。
+  # 固定欄位列的 locations 只從遮蔽後的文字抽;sed 失敗時它可能只輸出了一半(含未遮的原文),所以清空。
+  line=""
+  if red="$(redact_secrets < "$OUT_FILE")"; then
+    if printf '%s\n' "$red" | findings_utf8_ok; then
+      line="$(printf '%s\n' "$red" | FJ_TS="$ts" FJ_REPO="${REPO_ROOT:-}" FJ_MODE="${MODE_NAME:-}" \
+              FJ_BASE="$base" FJ_HEAD="$head" FJ_SEV="${SEV_SHOWN:-}" FJ_MODEL="${MODEL:-}" \
+              FJ_EFFORT="${EFFORT:-}" FJ_ROUND="$round" FJ_VERIFY="$1" \
+              findings_json_line)" || line=""
+    fi
+  else
+    red=""
+  fi
+  [ -n "$line" ] || line="$(printf '%s\n' "$red" | findings_fixed_line "$ts" "${SEV_SHOWN:-}" "$round")" || line=""
+  red=""
+  [ -n "$line" ] || return 1
+
+  cutoff=""
+  if [ "${CODEX_REVIEW_FINDINGS_TTL_DAYS:-90}" -gt 0 ] 2>/dev/null; then
+    now="$(date -u +%s)"
+    case "$now" in ''|*[!0-9]*) now="" ;; esac
+    if [ -n "$now" ]; then
+      now=$(( now - CODEX_REVIEW_FINDINGS_TTL_DAYS * 86400 ))
+      cutoff="$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$now" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || cutoff=""
+    fi
+  fi
+
+  lock="$log.lock"
+  deadline=$(( $(date +%s) + 10 ))
+  # 【每一輪都先過期限】(2026-12-10 review 抓到): 舊寫法只在「非陳舊」分支檢查期限,陳舊鎖 rmdir 失敗
+  # (目錄裡有檔、Windows 被別的程序握住)時迴圈既不 sleep 也不逾時,整支腳本卡在 完成( 之前。
+  # 陳舊分支只負責嘗試 rmdir;成功就立刻重搶,失敗照常 sleep,由期限收尾。
+  until mkdir "$lock" 2>/dev/null; do
+    [ "$(date +%s)" -lt "$deadline" ] || return 1
+    if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null; then
+      continue
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  # subshell 內的 EXIT trap 只管這個 subshell: 任何路徑離開都會放鎖、清 tmp。
+  # 【trap 只能引用非 local 變數】(2026-12-10 實測踩到): EXIT trap 在 subshell 結束時才跑,那時函式
+  # 已經 return、local 的 lock/tmp 都已離開作用域 → rmdir "" 失敗、鎖永遠留著,之後每一次都拿不到鎖。
+  # 所以鎖與 tmp 路徑另存在 FINDINGS_LOCK/FINDINGS_TMP(只活在這個 subshell,不會漏回主程序)。
+  FINDINGS_LOCK="$lock"; FINDINGS_TMP=""
+  trap 'rm -f "${FINDINGS_TMP:-}"; rmdir "${FINDINGS_LOCK:-}"' EXIT
+  FINDINGS_TMP="$(mktemp "$dir/.codex-review-findings.XXXXXX")" || return 1
+  tmp="$FINDINGS_TMP"
+  if [ -f "$log" ]; then
+    # [{] 而不寫 \{: 各家 awk 對 ERE 裡跳脫大括號的解讀不一。
+    LC_ALL=C awk -v cut="$cutoff" '
+      cut != "" && match($0, /^[{]"ts":"[^"]*"/) { if (substr($0, 8, RLENGTH - 8) < cut) next }
+      { print }' "$log" > "$tmp" || return 1
+  fi
+  printf '%s\n' "$line" >> "$tmp" || return 1
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$log" || return 1
+  FINDINGS_TMP=""
+  return 0
 }
 
 SEVERITY=""
@@ -1583,6 +1888,15 @@ if [ "$SHELL_ALL_FAILED" -ne 1 ]; then
   persist_ledger
 fi
 emit_telemetry "$FINAL_STATUS"
+
+# finding 帳本: 只有這條 `完成(…)` 路徑寫(RATE_LIMITED／FAILED／SKIP_DEDUP／TOO_LARGE 都在前面就 exit 了)。
+# shell 全部啟動失敗也照寫(不像 ledger 那樣跳過),但與內容全標【推論】同樣標 noverify——兩者都是
+# FINAL_STATUS=OK_NOVERIFY。subshell + 2>/dev/null: 帳本寫不成只印下面這一行,離開碼與後續輸出不變。
+if [ "$CODEX_REVIEW_FINDINGS" != "0" ]; then
+  FINDINGS_VERIFY=ok; [ "$FINAL_STATUS" = "OK_NOVERIFY" ] && FINDINGS_VERIFY=noverify
+  ( record_findings "$FINDINGS_VERIFY" ) 2>/dev/null \
+    || echo "[codex-review] 注意: finding 帳本沒寫成($CODEX_REVIEW_FINDINGS_LOG),本次複查結果不受影響。" >&2
+fi
 
 USAGE_SHOWN="$(grep -o '"usage":{[^}]*}' "$JSON_FILE" 2>/dev/null | tail -1)"
 if [ -n "$USAGE_SHOWN" ]; then
