@@ -16,6 +16,8 @@
 #   cache hit rate = cached_input_tokens / input_tokens。這是「有多少 input 走 0.1x 費率」。
 #   未快取 input   = input_tokens - cached_input_tokens。這才是實際被全額計費的量,
 #                    比總 input 更能反映成本——看趨勢要看這一欄。
+#   shell 指令／指令輸出(2026-12-11 起的 19 欄列才有) = codex 查證時跑了幾個指令、讀回多少字元。
+#                    小 diff 的 input 主要是「請求次數 × 固定前綴」,指令數偏高代表查太多次。
 set -uo pipefail
 
 LOG="${CODEX_REVIEW_LOG:-$HOME/.claude/cache/codex-review-usage.tsv}"
@@ -43,12 +45,13 @@ if [ ! -f "$LOG" ]; then
 else
 awk -F'\t' -v since="$SINCE" -v top="$TOP" -v logpath="$LOG" '
 $1=="ts" { next }                               # 表頭(不綁 NR==1: log 可能被截斷過或串接,中段也會出現表頭)
-NF < 17 { next }                                # 半列(寫入被截斷)不計。17 = 表頭欄位數
+NF != 17 && NF != 19 { next }                   # 半列(寫入被截斷)與拼接列不計。17 = 舊表頭、19 = 2026-12-11 起的表頭
 {
   day = substr($1,1,10)
   if (since != "" && day < since) next
   n++
   inp+=$9; cin+=$10; outp+=$11; rea+=$12; ch+=$8
+  if (NF == 19) { n19++; cmds+=$18; cmdch+=$19 }   # shell 指令數與輸出字元只有 19 欄的列有
   st[$16]++
   dn[day]++; di[day]+=$9; dc[day]+=$10
   mn[$3]++; mi[$3]+=$9; mc[$3]+=$10
@@ -69,7 +72,11 @@ END{
   printf "\n\n"
   printf "input %s  cached %s  未快取 %s  output %s(其中 reasoning %s)\n",
          k(inp), k(cin), k(inp-cin), k(outp), k(rea)
-  printf "cache hit rate %s   平均送出 %d 字元/次\n\n", pct(cin,inp), (n>0? ch/n : 0)
+  printf "cache hit rate %s   平均送出 %d 字元/次\n", pct(cin,inp), (n>0? ch/n : 0)
+  # 成本來自「請求次數 × 固定前綴」還是讀進來的工具輸出: 指令數高→查太多次,輸出字元高→讀太多(項目 444)
+  if (n19 > 0) printf "codex shell 指令 %d 個(平均 %.1f/次)  指令輸出 %s 字元(平均 %s/次)  [有這兩欄的 %d 次]\n",
+                      cmds, cmds/n19, k(cmdch), k(cmdch/n19), n19
+  printf "\n"
 
   print "── 依日 ──────────────────────────────────────────"
   printf "%-12s %5s %10s %10s %8s\n", "日期", "次數", "input", "未快取", "hit"

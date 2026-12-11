@@ -521,6 +521,12 @@ jnum() {
 # 只記成功的會低估成本,而低估成本正是當初沒人發現用量失控的原因。
 # 欄位轉義: 路徑含 tab/換行會把後續欄位整體位移,而 codex-usage.sh 全靠位置定址讀取。
 tsv() { local v="$1"; v="${v//$'\t'/ }"; v="${v//$'\n'/ }"; printf '%s' "$v"; }
+# 已完成的 command_execution 事件行(`codex exec --json` stdout)。只認結構不做全文比對,理由見下方
+# 「結構化偵測」段;那段的啟動失敗偵測與 emit_telemetry 的指令計數共用它,所以定義在這裡。
+shell_cmd_events() { # $1=JSONL 檔
+  grep -E '"type"[[:space:]]*:[[:space:]]*"item\.completed"' "$1" 2>/dev/null \
+    | grep -E '"type"[[:space:]]*:[[:space:]]*"command_execution"'
+}
 emit_telemetry() {  # $1=狀態(OK|OK_NOVERIFY|FAILED|RATE_LIMITED|SKIP_DEDUP|TOO_LARGE)
   local usage in_t cin_t out_t rea_t hit
   # JSON_FILE 要到呼叫 codex 前才建立,而去重 SKIP／送出前長度守門在那之前就會記遙測——
@@ -530,15 +536,32 @@ emit_telemetry() {  # $1=狀態(OK|OK_NOVERIFY|FAILED|RATE_LIMITED|SKIP_DEDUP|TO
   out_t="$(jnum "$usage" output_tokens)"; rea_t="$(jnum "$usage" reasoning_output_tokens)"
   : "${in_t:=0}" "${cin_t:=0}" "${out_t:=0}" "${rea_t:=0}"
   hit="$(awk -v a="$cin_t" -v b="$in_t" 'BEGIN{ if (b>0) printf "%.1f", a*100/b; else printf "" }')"
-  mkdir -p "$(dirname "$CODEX_REVIEW_LOG")" 2>/dev/null || true
-  if [ ! -f "$CODEX_REVIEW_LOG" ]; then
-    printf 'ts\trepo\tmode\ttarget\tseverity\tmodel\teffort\tsent_chars\tinput_tokens\tcached_input_tokens\toutput_tokens\treasoning_tokens\tcache_hit_pct\tsession_mode\tround\tstatus\trc\n' \
-      >> "$CODEX_REVIEW_LOG" 2>/dev/null || true
+  # shell_cmds / shell_output_chars(2026-12-11 項目 444 G): `--json` 沒有逐請求事件,看不出一次審查發了幾次
+  # 模型請求;但成本主要是「請求次數 × 固定前綴」加上讀進來的工具輸出(實測小 diff 的 input 有 58% 是前綴
+  # 重送),這兩欄讓之後不必重跑就分得出是讀太多還是查太多次。指令數含啟動失敗的;字元數是
+  # aggregated_output 在 JSON 裡【逸出後】的長度(\n 算 2),只作相對比較。沒有事件時兩欄是 0。
+  local cmd_n=0 cmd_chars=0
+  if [ -s "${JSON_FILE:-/dev/null}" ]; then
+    cmd_n="$(shell_cmd_events "$JSON_FILE" | grep -c .)"
+    cmd_chars="$(shell_cmd_events "$JSON_FILE" \
+      | grep -oE '"aggregated_output"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' \
+      | sed -E 's/^"aggregated_output"[[:space:]]*:[[:space:]]*"//; s/"$//' \
+      | awk '{ n += length($0) } END { print n+0 }')"
   fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  case "$cmd_n" in ''|*[!0-9]*) cmd_n=0 ;; esac
+  case "$cmd_chars" in ''|*[!0-9]*) cmd_chars=0 ;; esac
+  local header='ts	repo	mode	target	severity	model	effort	sent_chars	input_tokens	cached_input_tokens	output_tokens	reasoning_tokens	cache_hit_pct	session_mode	round	status	rc	shell_cmds	shell_output_chars'
+  mkdir -p "$(dirname "$CODEX_REVIEW_LOG")" 2>/dev/null || true
+  # 既有 log 的表頭是 17 欄的舊版時補一行新表頭(只補一次): 報表跳過任何一行表頭,不靠它定位,
+  # 但人工讀 log 時要看得出後面的列多了兩欄。
+  if [ ! -f "$CODEX_REVIEW_LOG" ] || ! grep -qxF "$header" "$CODEX_REVIEW_LOG" 2>/dev/null; then
+    printf '%s\n' "$header" >> "$CODEX_REVIEW_LOG" 2>/dev/null || true
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo '?')" "$(tsv "$REPO_ROOT")" "$MODE_NAME" \
     "$(tsv "$LEDGER_TARGET")" "$SEV_SHOWN" "$MODEL" "$EFFORT" "${PAYLOAD_CHARS:-0}" \
     "$in_t" "$cin_t" "$out_t" "$rea_t" "$hit" "$SESSION_MODE" "$ROUND_NO" "$1" "${RC:-}" \
+    "$cmd_n" "$cmd_chars" \
     >> "$CODEX_REVIEW_LOG" 2>/dev/null || true
 }
 
@@ -591,6 +614,7 @@ persist_ledger() {
        echo "model=$MODEL"
        echo "effort=$EFFORT"
        echo "prompt_policy=$PROMPT_POLICY_VERSION"
+       echo "repo_root=$REPO_ROOT"
        [ -n "$hint" ] && echo "resume_ttl_hint=$hint"
        true
      } > "$tmp" 2>/dev/null; then
@@ -613,25 +637,31 @@ SEVERITY=""
 BASE=""
 DOC=""
 KIND=""
+LINE_ID=""
 HARD=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --hard) HARD=1; shift ;;
-    --severity|--base|--doc|--kind)
+    --severity|--base|--doc|--kind|--line)
       # 缺值時 shift 2 不會位移(bash shift n > $# 失敗但不動參數),會變無限迴圈 → 先驗
       [ $# -ge 2 ] || { echo "[codex-review] 錯誤: $1 需要值。" >&2; exit 2; }
+      # --line 的空字串會讓 key 退回預設辨識而呼叫端以為已宣告;--severity "" 是既有的「未指定」寫法,不在此列
+      [ "$1" != "--line" ] || [ -n "$2" ] || { echo "[codex-review] 錯誤: --line 需要非空的值。" >&2; exit 2; }
       case "$1" in
         --severity) SEVERITY="$2" ;;
         --base)     BASE="$2" ;;
         --doc)      DOC="$2" ;;
         --kind)     KIND="$2" ;;
+        --line)     LINE_ID="$2" ;;
       esac
       shift 2 ;;
     -h|--help)
-      echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>]"
+      echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>] [--line <id>]"
       echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard]"
       echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
       echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
+      echo "      --line <id>(只用於 diff): 宣告這次屬於哪一條複查線。每輪開新 worktree 或每輪換 --base 時帶同一個 id,"
+      echo "      輪數才會累計;不帶時以 base@分支 辨識(同一 repo 的不同 worktree 共用)。"
       exit 0 ;;
     *) echo "[codex-review] 未知參數: $1" >&2; exit 2 ;;
   esac
@@ -649,6 +679,11 @@ if [ -n "$DOC" ] || [ -n "$KIND" ]; then
   esac
   [ -f "$DOC" ] || { echo "[codex-review] 錯誤: 找不到文件 '$DOC'(呼叫端應傳存在的檔案路徑)。" >&2; exit 2; }
   DOC_MODE=1
+fi
+if [ -n "$LINE_ID" ] && [ "$DOC_MODE" -eq 1 ]; then
+  # doc 模式的複查線就是文件本身(輪數另以 Cross-Check Log 為權威),另給 id 只會讓兩份紀錄對不上
+  echo "[codex-review] 錯誤: --line 只用於 diff 模式;doc 模式以文件本身辨識複查線。" >&2
+  exit 2
 fi
 if [ "$HARD" -eq 1 ] && [ "$DOC_MODE" -ne 1 ]; then
   # 靜默忽略會讓呼叫端以為用了 astra,所以顯錯
@@ -968,6 +1003,7 @@ EOF
 ${PROMPT_BODY}"
   PAYLOAD="$DIFF"
   SRC_INFO="base=$BASE (merge-base=${MB:0:12})"
+  [ -z "$LINE_ID" ] || SRC_INFO="$SRC_INFO line=$LINE_ID"
 fi
 
 # --- 輪次 ledger 與 resume 決策(2026-08-24 新增) ---
@@ -980,10 +1016,24 @@ fi
 # 收斂協議的權威來源,ledger 只補上 diff 模式先前完全沒有的輪次概念。
 if [ "$DOC_MODE" -eq 1 ]; then
   MODE_NAME="doc"; LEDGER_TARGET="$DOC"; MAX_ROUNDS="$MAX_ROUNDS_DOC"
+elif [ -n "$LINE_ID" ]; then
+  MODE_NAME="diff"; LEDGER_TARGET="line=$LINE_ID"; MAX_ROUNDS="$MAX_ROUNDS_DIFF"
 else
   MODE_NAME="diff"; LEDGER_TARGET="$BASE@$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"; MAX_ROUNDS="$MAX_ROUNDS_DIFF"
 fi
-SKEY="$(state_key "$REPO_ROOT" "$MODE_NAME" "$LEDGER_TARGET")"
+# 複查線的 repo 部分用 git common dir,不用工作根(2026-12-11 項目 444 G): 工作根(show-toplevel)每個
+# worktree 都不同,於是「每輪開新 worktree」的複查線每次都是第 1 輪,上限從不生效——434 這條線問了
+# 4 次、加上同日的 442 共 5 次,合計 326 萬 input,一次超限警示都沒印。common dir 是同一 repo 所有
+# worktree 共用的 .git,必須取絕對路徑(預設輸出在主工作樹是相對的 .git)。
+# 這只讓既有上限真正生效,沒有放寬: 具名分支仍以 base@分支 各自成線(換分支 = 換複查線的既有裁定不變),
+# detached worktree 以 base@HEAD 共用;每輪還換 --base 的呼叫端用 --line 宣告延續。
+# ~/.claude 這類三個 repo 共用工作樹的情況: common dir 與產生 diff 的 git 呼叫看的是同一個 repo
+# (都由 cwd 的 .git 決定),兩者一致。
+# 已知殘餘: 同一條線兩個 worktree【同時】送審時,兩邊都讀到上一輪的輪數、各自寫回同一個值,少計一輪
+# (state 與快照仍是 tmp+mv 原子寫入,不會半份)。方向是少警示不是誤擋,沒有加鎖。
+LEDGER_REPO="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+[ -n "$LEDGER_REPO" ] || LEDGER_REPO="$REPO_ROOT"   # 不在 git repo(doc 模式)時退回工作根
+SKEY="$(state_key "$LEDGER_REPO" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
 SNAP_FILE="$CODEX_REVIEW_STATE/$SKEY.payload"
 PREV_ROUNDS="$(state_get "$STATE_FILE" rounds)"
@@ -1055,7 +1105,12 @@ if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
     case "$TTL_HINT" in ''|*[!0-9]*) TTL_HINT="$CODEX_RESUME_TTL" ;; esac
     EFF_TTL="$CODEX_RESUME_TTL"
     [ "$TTL_HINT" -lt "$EFF_TTL" ] && EFF_TTL="$TTL_HINT"
-    if [ -z "$DELTA" ]; then
+    PREV_ROOT="$(state_get "$STATE_FILE" repo_root)"
+    if [ -n "$PREV_ROOT" ] && [ "$PREV_ROOT" != "$REPO_ROOT" ]; then
+      # 複查線跨 worktree 共用之後(見 LEDGER_REPO),上一個 session 的 --cd 與 access_note 宣告的是
+      # 另一個工作根;續用它會讓 codex 在舊工作根查證,而 resume 輪的 prompt 不再重送路徑。放在第一關。
+      echo "[codex-review] 注意: 這條複查線的上一輪在另一個工作根($PREV_ROOT),本輪走 fresh 送全文。" >&2
+    elif [ -z "$DELTA" ]; then
       # 內容有變(否則上面已 SKIP),但算不出可送的 delta —— 例如變更只是「某檔案被還原」。
       # 送半份比送全文危險,退 fresh。
       echo "[codex-review] 注意: 算不出可送的增量(可能是變更為「還原某檔案」),本輪走 fresh 送全文。" >&2
@@ -1429,10 +1484,7 @@ TOOL_FAIL_LINES="$(grep -vE '^(@@|\+\+\+|---|diff --git|index [0-9a-f]+\.\.|[+-]
 #   "…process: boom\nrunning: pwsh -c Get-Secret --token=SEKRET99" 實測整段印出,cut -c1-120 擋不住。
 # 真實的錯誤類型是單行純文字,不含反斜線;停在第一個反斜線同時消除 \n／\r\n 與 \" 的字面殘留。
 # 反斜線之前仍可能有自由文字——靠「 | 」與 cwd=／cmd= 的切除、長度上限擋,不是白名單。
-shell_cmd_events() { # $1=JSONL 檔 → 已完成的 command_execution 事件行
-  grep -E '"type"[[:space:]]*:[[:space:]]*"item\.completed"' "$1" 2>/dev/null \
-    | grep -E '"type"[[:space:]]*:[[:space:]]*"command_execution"'
-}
+# shell_cmd_events 定義在 emit_telemetry 前面(遙測也要用它計指令數),條件同這裡講的前兩項。
 shell_launch_failures() { # stdin=shell_cmd_events 的輸出 → 每個啟動失敗印一行錯誤類型
   grep -E '"status"[[:space:]]*:[[:space:]]*"failed"' \
     | grep -E '"exit_code"[[:space:]]*:[[:space:]]*-1[[:space:]]*[,}]' \

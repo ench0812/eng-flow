@@ -626,6 +626,49 @@ ok "輪數歸零後不再警示"              hasnt "次諮詢" "$RESET_OUT"
 BR_OUT="$(cd "$GR" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$LG6" CODEX_REVIEW_LOG="$STUB2/u6.tsv" bash "$SCRIPT" --severity required --base main 2>&1)"
 ok "換分支 → 另一條複查線"           has "fresh round=1" "$BR_OUT"
 ( cd "$GR" && git checkout -q main )
+
+# --- 帳本 key 用 git common dir(2026-12-11 項目 444 G) ---
+# 實例: 434 這條複查線每輪開新 worktree,帳本以 show-toplevel(每個 worktree 不同)為 key,4 次都是 round=1,
+# 超限警示從沒印過。改用 common dir 之後,同一 repo 的 worktree 共用同一條線。
+GC="$STUB2/repo-wt"; mkdir -p "$GC"
+( cd "$GC" && git init -q . && git config user.email t@t.t && git config user.name t \
+  && printf 'base\n' > f.txt && git add -A && git commit -qm i && git branch -M main \
+  && git worktree add -q --detach "$STUB2/wt1" main && git worktree add -q --detach "$STUB2/wt2" main \
+  && git worktree add -q -b feat-a "$STUB2/wt3" main && git worktree add -q -b feat-b "$STUB2/wt4" main ) >/dev/null 2>&1
+for w in wt1 wt2 wt3 wt4; do printf '%s\n' "$w" > "$STUB2/$w/f.txt"; done
+runw() { # $1=ledger 目錄 $2=工作目錄 其餘=額外參數
+  local lg="$1" d="$2"; shift 2
+  ( cd "$d" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$lg" CODEX_REVIEW_LOG="$STUB2/u-wt.tsv" \
+      bash "$SCRIPT" --severity required --base main "$@" 2>&1 )
+}
+W1="$(runw "$STUB2/lg-wt" "$STUB2/wt1")"; W2="$(runw "$STUB2/lg-wt" "$STUB2/wt2")"
+ok "worktree: 前提——第一個 worktree 是第 1 輪"               has "fresh round=1" "$W1"
+ok "worktree: 同 repo 另一個 worktree 送同一線 → 累計成第 2 輪" has "fresh round=2" "$W2"
+ok "worktree: ledger 記下本輪的工作根(resume 不跨工作根用)"    has "repo_root=.*wt2" "$(cat "$STUB2"/lg-wt/*.state)"
+# 具名分支照舊各算各的(既有裁定「換分支 = 換複查線」不因 worktree 改變)
+W3="$(runw "$STUB2/lg-wt" "$STUB2/wt3")"; W4="$(runw "$STUB2/lg-wt" "$STUB2/wt4")"
+ok "worktree: 具名分支 feat-a 自成一線"   has "fresh round=1" "$W3"
+ok "worktree: 具名分支 feat-b 自成一線"   has "fresh round=1" "$W4"
+# --line: 每輪換 --base(434 r3、r4 各用上一輪審過的 commit)的呼叫端宣告延續同一線
+MAIN_SHA="$(git -C "$GC" rev-parse main)"
+printf 'wt1-b\n' > "$STUB2/wt1/f.txt"; printf 'wt2-b\n' > "$STUB2/wt2/f.txt"
+L1="$(runw "$STUB2/lg-line" "$STUB2/wt1" --line feat-x)"
+L2="$(cd "$STUB2/wt2" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-line" CODEX_REVIEW_LOG="$STUB2/u-wt.tsv" \
+      bash "$SCRIPT" --severity required --base "$MAIN_SHA" --line feat-x 2>&1)"
+ok "--line: 第一次是第 1 輪"                    has "fresh round=1" "$L1"
+ok "--line: 換 worktree 又換 base 仍累計成第 2 輪" has "fresh round=2" "$L2"
+ok "--line: 複查線名稱印出 line id"             has "line=feat-x" "$L2"
+# 負控: 不帶 --line、base 字串不同 → 仍是不同的線(--line 才是把它們接起來的東西)
+printf 'wt2-c\n' > "$STUB2/wt2/f.txt"
+L3="$(cd "$STUB2/wt2" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-line" CODEX_REVIEW_LOG="$STUB2/u-wt.tsv" \
+      bash "$SCRIPT" --severity required --base "$MAIN_SHA" 2>&1)"
+ok "--line 負控: 不帶 --line 的另一個 base 自成一線" has "fresh round=1" "$L3"
+# 呼叫端合約: --line 只用於 diff 模式、要有值
+LD="$(PATH="$STUB2:$PATH" bash "$SCRIPT" --severity required --doc "$D2" --kind spec --line x 2>&1)"; rcld=$?
+ok "--line 搭 --doc → exit 2"       test "$rcld" -eq 2
+ok "--line 搭 --doc → 說明原因"     has "line 只用於 diff 模式" "$LD"   # 樣式不能以 -- 開頭: has 用 grep,會被當成選項
+LE="$(PATH="$STUB2:$PATH" bash "$SCRIPT" --severity required --line 2>&1)"; rcle=$?
+ok "--line 缺值 → exit 2"           test "$rcle" -eq 2
 ok "diff 警示仍不阻斷"               has "完成(" "$DIFF_OUT"
 
 # 軟性大小警示
@@ -740,7 +783,9 @@ ok "遙測: cached 落欄"          test "$(fld 10)" = "9984"
 ok "遙測: output 落欄"          test "$(fld 11)" = "700"
 ok "遙測: reasoning 落欄"       test "$(fld 12)" = "500"
 ok "遙測: hit rate 計算正確"    test "$(fld 13)" = "65.1"
-ok "遙測: TSV 欄位數 = 17"      test "$(awk -F'\t' 'END{print NF}' "$TSV7")" -eq 17
+ok "遙測: TSV 欄位數 = 19"      test "$(awk -F'\t' 'END{print NF}' "$TSV7")" -eq 19
+ok "遙測: 沒有 shell 事件 → 指令數 0"   test "$(fld 18)" = "0"
+ok "遙測: 沒有 shell 事件 → 輸出字元 0" test "$(fld 19)" = "0"
 ok "用量行印出 hit rate"        has "cache hit 65.1%" "$O_T"
 ok "ledger 記下 session_id"     has "session_id=$TID" "$(cat "$LG7"/*.state)"
 
@@ -808,6 +853,37 @@ ok "cygpath 印空字串: 覆寫仍生效(保留原路徑)" laa_overridden 1
 mk_doc7 v4f; : > "$LAA"
 run7 LOCALAPPDATA="$FAKE_LAA" PATH="$STUB2/bincyg-fail:$STUB2:$PATH" IGNORE=1 >/dev/null
 ok "cygpath 失敗(exit 1): 覆寫仍生效(保留原路徑)" laa_overridden 1
+
+# resume 不跨工作根(項目 444 G): key 改用 common dir 之後,同一條線的上一個 session 可能綁在另一個
+# worktree 的 --cd 上;續用它等於讓 codex 在舊工作根查證。放在 resume 判斷的第一關,
+# 所以與 delta 大小、TTL 無關都要退 fresh。
+printf 'rs1\n' > "$STUB2/wt1/f.txt"; printf 'rs2\n' > "$STUB2/wt2/f.txt"
+runrs() { ( cd "$1" && PATH="$STUB2:$PATH" CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 CODEX_REVIEW_STATE="$STUB2/lg-rs" \
+            CODEX_REVIEW_LOG="$STUB2/u-rs.tsv" bash "$SCRIPT" --severity required --base main 2>&1 ); }
+RS1="$(runrs "$STUB2/wt1")"; : > "$ARGV"
+RS2="$(runrs "$STUB2/wt2")"
+ok "resume 不跨工作根: 前提——第一輪完成"   has "fresh round=1" "$RS1"
+ok "resume 不跨工作根: 第二輪走 fresh"     has "fresh round=2" "$RS2"
+ok "resume 不跨工作根: 明講原因"           has "另一個工作根" "$RS2"
+ok "resume 不跨工作根: 沒帶 resume 子指令" hasnt "^resume$" "$(cat "$ARGV")"
+
+# 遙測新欄位與舊表頭(項目 444 G): 既有的 17 欄 log 之後接 19 欄的列,要補一行新表頭讓報表與人工讀得懂
+OLD_TSV="$STUB2/u-old.tsv"
+printf 'ts\trepo\tmode\ttarget\tseverity\tmodel\teffort\tsent_chars\tinput_tokens\tcached_input_tokens\toutput_tokens\treasoning_tokens\tcache_hit_pct\tsession_mode\tround\tstatus\trc\n' > "$OLD_TSV"
+printf '2026-12-01T00:00:00Z\t/r\tdiff\tmain@x\trequired\tm\tmedium\t10\t1000\t400\t10\t5\t40.0\tfresh\t1\tOK\t0\n' >> "$OLD_TSV"
+mk_doc7 v-old
+PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-old" CODEX_REVIEW_LOG="$OLD_TSV" \
+  bash "$SCRIPT" --doc "$D7" --kind spec --severity required >/dev/null 2>&1
+ok "舊表頭的 log: 補上新表頭"      test "$(grep -c '	shell_cmds	shell_output_chars$' "$OLD_TSV")" -eq 1
+ok "舊表頭的 log: 新列是 19 欄"    test "$(awk -F'\t' 'END{print NF}' "$OLD_TSV")" -eq 19
+mk_doc7 v-old2
+PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-old" CODEX_REVIEW_LOG="$OLD_TSV" \
+  bash "$SCRIPT" --doc "$D7" --kind spec --severity required >/dev/null 2>&1
+ok "舊表頭的 log: 新表頭只補一次"  test "$(grep -c '	shell_cmds	shell_output_chars$' "$OLD_TSV")" -eq 1
+# codex-usage.sh: 17 欄舊列與 19 欄新列混讀,兩種都計入總數,指令兩欄只算新列
+UO="$(bash "$ROOT/scripts/codex-usage.sh" --log "$OLD_TSV" --decide-log "$STUB2/no-decide.tsv" 2>/dev/null)"
+ok "codex-usage 混讀: 新舊列都計入"        has "呼叫 3 次" "$UO"
+ok "codex-usage 混讀: 指令兩欄只算 19 欄列" has "有這兩欄的 2 次" "$UO"
 
 # === LAUNCHFAIL-BEGIN ===
 # --- codex shell 啟動失敗的結構化偵測(2026-10-14) ---
@@ -889,6 +965,9 @@ ok "(a) 全部失敗 → telemetry=OK_NOVERIFY"  test "$(lf_st16)" = "OK_NOVERIF
 ok "(a2) 部分失敗 → 完成行標次數與正常啟動數" test "$(lf_done "$O" | grep -c '啟動失敗 2 次(另有 1 次正常啟動),部分結論為推論')" -eq 1
 ok "(a2) 部分失敗 → 不說「全為推論」"        test "$(lf_done "$O" | grep -c '全為推論')" -eq 0
 ok "(a2) 部分失敗 → telemetry 維持 OK"       test "$(lf_st16)" = "OK"
+# 遙測新欄位(項目 444 G): 已完成的 command_execution 數(含啟動失敗的)與輸出字元合計
+ok "(a2) 遙測: shell 指令數 = 3"           test "$(awk -F'\t' 'END{print $18}' "$LF/usage.tsv")" = "3"
+ok "(a2) 遙測: 指令輸出字元 = 三則輸出加總" test "$(awk -F'\t' 'END{print $19}' "$LF/usage.tsv")" = "$(( ${#LF_ERR} * 2 + 8 ))"
 # (a3) 第二種啟動錯誤字樣
 lf_item "CreateProcessAsUserW failed: 5" -1 failed | lf_events; O="$(lf_run)"
 ok "(a3) CreateProcess*W failed 也被偵測"     lf_marked "$O"
