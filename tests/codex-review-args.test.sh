@@ -1283,12 +1283,12 @@ ok "同一個 home: 照常 resume"                    has "resume(11111111)" "$O
 ok "同一個 home: resume 也帶 --disable apps"     test "$(disabled_of apps)" -eq 1
 ok "同一個 home: resume 也帶 skills 關閉"        has '^skills.bundled.enabled=false$' "$(cat "$ARGV")"
 
-# resume 不跨工作根(項目 444 G): key 改用 common dir 之後,同一條線的上一個 session 可能綁在另一個
+# resume 不跨工作根(項目 444 G): 用 --line(或同一分支換 worktree)接起來的線,上一個 session 可能綁在另一個
 # worktree 的 --cd 上;續用它等於讓 codex 在舊工作根查證。放在 resume 判斷的第一關,
 # 所以與 delta 大小、TTL 無關都要退 fresh。
 printf 'rs1\n' > "$STUB2/wt1/f.txt"; printf 'rs2\n' > "$STUB2/wt2/f.txt"
 runrs() { ( cd "$1" && PATH="$STUB2:$PATH" CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 CODEX_REVIEW_STATE="$STUB2/lg-rs" \
-            CODEX_REVIEW_LOG="$STUB2/u-rs.tsv" bash "$SCRIPT" --severity required --base main 2>&1 ); }
+            CODEX_REVIEW_LOG="$STUB2/u-rs.tsv" bash "$SCRIPT" --severity required --base main --line rs 2>&1 ); }
 RS1="$(runrs "$STUB2/wt1")"; : > "$ARGV"
 RS2="$(runrs "$STUB2/wt2")"
 ok "resume 不跨工作根: 前提——第一輪完成"   has "fresh round=1" "$RS1"
