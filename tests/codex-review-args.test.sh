@@ -1700,6 +1700,34 @@ ok "快照錯配: 走 fresh"                      has "fresh round=2" "$IL"
 IL="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/il-c")"
 ok "快照錯配: 對照組 配對一致照常 resume"    has "resume(11111111)" "$IL"
 
+# --- 上一輪副本的暫存檔建不出來 → 直接失敗,不退回可預測路徑(Codex r2) ---
+# 共享暫存目錄裡,別人可以先建好 codex-prev-<pid>.txt 並保留寬權限,cp 進去就把完整上一輪 payload 交出去。
+# doc 模式帳本段的 mktemp 依序是: 第 1 次=state 副本、第 2 次=快照副本(要有上一輪)。cp 間諜記下每個寫入目的地。
+MK="$STUB/mkfail"; mkdir -p "$MK"
+printf '%s\n' '#!/bin/sh' 'n=$(( $(cat "$MK_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$MK_COUNT"' \
+  '[ "$n" -ne "$MK_FAIL_AT" ] || exit 1' "exec \"$(command -v mktemp)\" \"\$@\"" > "$MK/mktemp"
+printf '%s\n' '#!/bin/sh' 'echo "$@" >> "$CP_LOG"' "exec \"$(command -v cp)\" \"\$@\"" > "$MK/cp"
+chmod +x "$MK/mktemp" "$MK/cp"
+mk_stub ': > "'"$STUB"'/mk_called"; cat >/dev/null; printf "%s\n" "無重大補充" "收斂問句:無"'
+mkrun() { # $1=第幾次 mktemp 失敗(0=不失敗) $2=ledger 目錄
+  rm -f "$MK/count" "$MK/cp.log" "$STUB/mk_called"; rm -rf "$MK/tmp"; mkdir -p "$MK/tmp"
+  PATH="$MK:$PATH" TMPDIR="$MK/tmp" MK_COUNT="$MK/count" MK_FAIL_AT="$1" CP_LOG="$MK/cp.log" hrun "$2"
+}
+# 每一案各用自己的帳本(先跑過 m1),互不被別案留下的快照去重
+il_doc m1; for at in 0 1 2; do hrun "$STUB/mk-ledger-$at" >/dev/null; done
+il_doc m2
+for at in 1 2; do
+  MKO="$(mkrun "$at" "$STUB/mk-ledger-$at")"; mkrc=$?
+  ok "mktemp 第 $at 次失敗: exit 1"              test "$mkrc" -eq 1
+  ok "mktemp 第 $at 次失敗: 明講沒有複查"        has "FAILED: 無法建立暫存檔" "$MKO"
+  ok "mktemp 第 $at 次失敗: 沒叫到 codex"        test ! -e "$STUB/mk_called"
+  ok "mktemp 第 $at 次失敗: 不寫可預測的路徑"    hasnt 'codex-\(state\|prev\)-' "$(cat "$MK/cp.log" 2>/dev/null)"
+  ok "mktemp 第 $at 次失敗: 不留暫存檔"          test -z "$(ls -A "$MK/tmp")"
+done
+MKO="$(mkrun 0 "$STUB/mk-ledger-0")"
+ok "mktemp 對照組: 照常完成"                     has "完成(" "$MKO"
+ok "mktemp 對照組: cp 間諜看得到快照複製"        has '[.]payload' "$(cat "$MK/cp.log" 2>/dev/null)"
+
 # --- prompt 政策版本(2026-08-31,codex 複查抓到) ---
 # 命題: resume 沿用舊 session 的對話歷史,而 resume 輪的 prompt 只說「規則同先前輪次」。
 # 若那個 session 建立於舊版 access_note,新加的讀取範圍限制在該輪【等於不存在】,且外表

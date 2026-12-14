@@ -1496,7 +1496,11 @@ SKEY="$(state_key "$LEDGER_REPO" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
 SNAP_FILE="$CODEX_REVIEW_STATE/$SKEY.payload"
 # 上一輪的欄位一律讀同一份副本: 並行的另一輪中途換掉 state 時,不會拼出「A 的快照、B 的 session」。
-STATE_VIEW="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-state-$$.txt")"
+# 兩個副本的暫存檔建不出來就直接失敗,不退回可預測的檔名: 共享暫存目錄裡別人可以先建好同名檔並保留
+# 寬權限,cp 進去等於把完整的上一輪 payload 交出去。
+STATE_VIEW="$(mktemp 2>/dev/null)" && [ -n "$STATE_VIEW" ] || {
+  echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
+  exit 1; }
 cp "$STATE_FILE" "$STATE_VIEW" 2>/dev/null || : > "$STATE_VIEW"
 PREV_ROUNDS="$(state_get "$STATE_VIEW" rounds)"
 case "$PREV_ROUNDS" in ''|*[!0-9]*) PREV_ROUNDS=0 ;; esac   # ledger 讀不到/損毀一律當 0,不阻斷
@@ -1536,7 +1540,10 @@ SESSION_MODE="fresh"; RESUME_ID=""; DELTA=""; RESUME_AGE=0
 # 複製失敗)一律當作沒有上一輪快照: 多送一次,不會漏送。
 PREV_SNAP=""
 if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ]; then
-  PREV_SNAP="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-prev-$$.txt")"
+  PREV_SNAP="$(mktemp 2>/dev/null)" && [ -n "$PREV_SNAP" ] || {
+    rm -f "$STATE_VIEW"
+    echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
+    exit 1; }
   PREV_SHA="$(state_get "$STATE_VIEW" payload_sha)"
   if ! cp "$SNAP_FILE" "$PREV_SNAP" 2>/dev/null || [ -z "$PREV_SHA" ] || [ "$(stream_sha < "$PREV_SNAP")" != "$PREV_SHA" ]; then
     echo "[codex-review] 注意: 上一輪的快照與 state 不是同一輪(並行送審?),本輪視為沒有上一輪快照,走 fresh 送全文。" >&2
