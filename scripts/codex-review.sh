@@ -218,7 +218,7 @@ set -uo pipefail
 # 別處的連結)並保留寬權限,腳本照寫進去就是覆寫掉別的檔,或把 diff／payload／回覆交給對方。
 # (finding 帳本的暫存檔另有處理: 建不出來只是不記帳,不影響已完成的複查。)
 tmp_fail() {
-  echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
+  echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫、磁碟是否已滿)——複查沒有發生,呼叫端不得視為已複查。" >&2
   exit 1; }
 
 # --- 嚴重度 → 模型/effort 映射(集中一處,要調策略只改這裡) ---
@@ -1552,7 +1552,8 @@ if [ -n "$PREV_SNAP" ] \
    && [ "$(state_get "$STATE_VIEW" model)" = "$MODEL" ] \
    && [ "$(state_get "$STATE_VIEW" effort)" = "$EFFORT" ]; then
   PAY_TMP="$(mktemp 2>/dev/null)" && [ -n "$PAY_TMP" ] || { rm -f "$STATE_VIEW" "$PREV_SNAP"; tmp_fail; }
-  printf '%s\n' "$PAYLOAD" > "$PAY_TMP"
+  # 寫不完整(磁碟／配額滿)的檔拿去比對,可能剛好等於上一輪而誤 SKIP,所以寫入失敗也結束。
+  printf '%s\n' "$PAYLOAD" > "$PAY_TMP" || { rm -f "$PAY_TMP" "$STATE_VIEW" "$PREV_SNAP"; tmp_fail; }
 
   # 去重限同一工作根、同一比較基底: diff 逐位元相同時,沒出現在 diff 裡的呼叫端仍可能不同(輪數照複查線累計)。
   if [ "$CODEX_REVIEW_FORCE" != "1" ] && cmp -s "$PREV_SNAP" "$PAY_TMP" \

@@ -1708,7 +1708,9 @@ ok "快照錯配: 對照組 配對一致照常 resume"    has "resume(11111111)"
 # doc 模式帳本段的 mktemp 依序是: 第 1 次=state 副本、第 2 次=快照副本(要有上一輪)。cp 間諜記下每個寫入目的地。
 MK="$STUB/mkfail"; mkdir -p "$MK"
 printf '%s\n' '#!/bin/sh' 'n=$(( $(cat "$MK_COUNT" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$MK_COUNT"' \
-  '[ "$n" -ne "$MK_FAIL_AT" ] || exit 1' "exec \"$(command -v mktemp)\" \"\$@\"" > "$MK/mktemp"
+  '[ "$n" -ne "$MK_FAIL_AT" ] || exit 1' \
+  '[ "$n" -ne "${MK_BAD_AT:-0}" ] || { echo /nonexistent-eng-flow/x; exit 0; }' \
+  "exec \"$(command -v mktemp)\" \"\$@\"" > "$MK/mktemp"
 printf '%s\n' '#!/bin/sh' 'echo "$@" >> "$CP_LOG"' "exec \"$(command -v cp)\" \"\$@\"" > "$MK/cp"
 chmod +x "$MK/mktemp" "$MK/cp"
 mk_stub ': > "'"$STUB"'/mk_called"; cat >/dev/null; printf "%s\n" "無重大補充" "收斂問句:無"'
@@ -1767,7 +1769,7 @@ MKO="$(mkplant 0 "$STUB/mk-diff0" --severity required --base HEAD)"
 ok "mktemp 哨兵對照組(diff): 照常完成"     has "完成(" "$MKO"
 ok "mktemp 哨兵對照組(diff): 哨兵原封不動" planted_only
 # doc 模式有上一輪時: 第 3 次=本輪 payload、第 4～7 次=codex 的 stderr／rc／JSON／回覆
-il_doc m3; for at in 0 3 4 5 6 7; do hrun "$STUB/mk-out-$at" >/dev/null; done
+il_doc m3; for at in 0 3 4 5 6 7 wr; do hrun "$STUB/mk-out-$at" >/dev/null; done
 il_doc m4
 MKCWD="$HR"   # 要與 hrun 同一個工作根,否則是另一條複查線、走不到 payload 暫存那一步
 for at in 3 4 5 6 7; do
@@ -1777,6 +1779,9 @@ done
 MKO="$(mkplant 0 "$STUB/mk-out-0" --doc "$HR/spec.md" --kind spec --severity required)"
 ok "mktemp 哨兵對照組(doc): 照常完成"      has "完成(" "$MKO"
 ok "mktemp 哨兵對照組(doc): 哨兵原封不動"  planted_only
+# payload 暫存檔建得出來但寫不進去(磁碟／配額滿): 不完整的檔不可拿去去重比對。第 3 次 mktemp 回一個寫不進去的路徑。
+MKO="$(MK_BAD_AT=3 mkplant 0 "$STUB/mk-out-wr" --doc "$HR/spec.md" --kind spec --severity required)"; mkrc=$?
+mkfail_case "payload 暫存寫入失敗" 3
 
 # --- prompt 政策版本(2026-08-31,codex 複查抓到) ---
 # 命題: resume 沿用舊 session 的對話歷史,而 resume 輪的 prompt 只說「規則同先前輪次」。
