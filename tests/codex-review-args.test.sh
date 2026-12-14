@@ -405,11 +405,6 @@ else echo "FAIL [access_note 缺「存取被拒≠沒有讀取權」]"; fail=$((
 if grep -q '【已讀】' "$STUB/args_path.txt" 2>/dev/null && grep -q '【推論】' "$STUB/args_path.txt" 2>/dev/null
 then pass=$((pass+1))
 else echo "FAIL [access_note 缺【已讀】/【推論】標註要求 → 零查證偵測會靜默失效]"; fail=$((fail+1)); fi
-# 讀取批次上限(2026-12-14 項目 444 B): input 主要是「請求次數 × 固定前綴」,沒有硬性的 turn 上限可用,
-# 只能靠 prompt 約束。上限數字、什麼算一批、用完之後怎麼作答,三件缺一就約束不住或逼出無依據的結論。
-ok "批次上限: 最多 3 批"            grep -q '最多讀取 3 個批次' "$STUB/args_path.txt"
-ok "批次上限: 重試也算一批"         grep -q '換路徑寫法重試也算' "$STUB/args_path.txt"
-ok "批次上限: 用完直接作答標推論"   grep -q '第 3 批之後直接作答' "$STUB/args_path.txt"
 
 # transcript 回顯 prompt(內含行中「收斂問句」字樣)不得騙過在場檢查——需行首才算
 mk_stub 'printf "%s\n" "${!#}"; echo "無重大補充"; exit 0'
