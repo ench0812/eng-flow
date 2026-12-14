@@ -1001,8 +1001,21 @@ runw() { # $1=ledger 目錄 $2=工作目錄 其餘=額外參數
 }
 W1="$(runw "$STUB2/lg-wt" "$STUB2/wt1")"; W2="$(runw "$STUB2/lg-wt" "$STUB2/wt2")"
 ok "worktree: 前提——第一個 worktree 是第 1 輪"               has "fresh round=1" "$W1"
-ok "worktree: 同 repo 另一個 worktree 送同一線 → 累計成第 2 輪" has "fresh round=2" "$W2"
+ok "worktree: detached 各自成線——另一個 detached worktree 仍是第 1 輪" has "fresh round=1" "$W2"
+ok "worktree: detached 沒帶 --line → 提示帶 --line"            has "帶同一個 --line" "$W2"
+ok "worktree: detached 提示不阻斷"                              has "完成(" "$W2"
 ok "worktree: ledger 記下本輪的工作根(resume 不跨工作根用)"    has "repo_root=.*wt2" "$(cat "$STUB2"/lg-wt/*.state)"
+printf 'wt1-again\n' > "$STUB2/wt1/f.txt"
+ok "worktree: 同一個 detached worktree 再送 → 照舊累計"        has "fresh round=2" "$(runw "$STUB2/lg-wt" "$STUB2/wt1")"
+# 同一條具名分支換到另一個 worktree(前一個移掉後重開)仍是同一線——common dir key 的預設效果
+git -C "$GC" worktree add -q -b feat-c "$STUB2/wt5" main >/dev/null 2>&1; printf 'wt5\n' > "$STUB2/wt5/f.txt"
+N1="$(runw "$STUB2/lg-br" "$STUB2/wt5")"
+git -C "$GC" worktree remove --force "$STUB2/wt5" >/dev/null 2>&1
+git -C "$GC" worktree add -q "$STUB2/wt6" feat-c >/dev/null 2>&1; printf 'wt6\n' > "$STUB2/wt6/f.txt"
+N2="$(runw "$STUB2/lg-br" "$STUB2/wt6")"
+ok "worktree: 具名分支前提——第 1 輪"                           has "fresh round=1" "$N1"
+ok "worktree: 同一具名分支換 worktree → 累計成第 2 輪"          has "fresh round=2" "$N2"
+ok "worktree: 具名分支不印 --line 提示"                         hasnt "帶同一個 --line" "$N2"
 # 具名分支照舊各算各的(既有裁定「換分支 = 換複查線」不因 worktree 改變)
 W3="$(runw "$STUB2/lg-wt" "$STUB2/wt3")"; W4="$(runw "$STUB2/lg-wt" "$STUB2/wt4")"
 ok "worktree: 具名分支 feat-a 自成一線"   has "fresh round=1" "$W3"
@@ -1016,6 +1029,7 @@ L2="$(cd "$STUB2/wt2" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-line"
 ok "--line: 第一次是第 1 輪"                    has "fresh round=1" "$L1"
 ok "--line: 換 worktree 又換 base 仍累計成第 2 輪" has "fresh round=2" "$L2"
 ok "--line: 複查線名稱印出 line id"             has "line=feat-x" "$L2"
+ok "--line: detached 帶了 --line 不再提示"      hasnt "帶同一個 --line" "$L1$L2"
 # 負控: 不帶 --line、base 字串不同 → 仍是不同的線(--line 才是把它們接起來的東西)
 printf 'wt2-c\n' > "$STUB2/wt2/f.txt"
 L3="$(cd "$STUB2/wt2" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-line" CODEX_REVIEW_LOG="$STUB2/u-wt.tsv" \

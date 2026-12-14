@@ -1035,7 +1035,7 @@ while [ $# -gt 0 ]; do
       echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
       echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
       echo "      --line <id>(只用於 diff): 宣告這次屬於哪一條複查線。每輪開新 worktree 或每輪換 --base 時帶同一個 id,"
-      echo "      輪數才會累計;不帶時以 base@分支 辨識(同一 repo 的不同 worktree 共用)。"
+      echo "      輪數才會累計;不帶時以 base@分支 辨識(同一分支換 worktree 仍累計;detached HEAD 依工作根各自計)。"
       exit 0 ;;
     *) echo "[codex-review] 未知參數: $1" >&2; exit 2 ;;
   esac
@@ -1457,13 +1457,19 @@ fi
 # 4 次、加上同日的 442 共 5 次,合計 326 萬 input,一次超限警示都沒印。common dir 是同一 repo 所有
 # worktree 共用的 .git,必須取絕對路徑(預設輸出在主工作樹是相對的 .git)。
 # 這只讓既有上限真正生效,沒有放寬: 具名分支仍以 base@分支 各自成線(換分支 = 換複查線的既有裁定不變),
-# detached worktree 以 base@HEAD 共用;每輪還換 --base 的呼叫端用 --line 宣告延續。
+# 同一分支換到別的 worktree 仍是同一線;每輪換 --base 或每輪開新 detached worktree 的呼叫端用 --line
+# 宣告延續。detached HEAD 沒有分支名可分辨,key 仍用工作根(2026-12-14 Home 裁定): 併成 base@HEAD 一線會把
+# 不相干的複查算在一起,超限警示叫人停下就可能擋掉正常的審查;434 那幾輪每輪換 base,併線也併不到。
 # ~/.claude 這類三個 repo 共用工作樹的情況: common dir 與產生 diff 的 git 呼叫看的是同一個 repo
 # (都由 cwd 的 .git 決定),兩者一致。
 # 已知殘餘: 同一條線兩個 worktree【同時】送審時,兩邊都讀到上一輪的輪數、各自寫回同一個值,少計一輪
 # (state 與快照仍是 tmp+mv 原子寫入,不會半份)。方向是少警示不是誤擋,沒有加鎖。
 LEDGER_REPO="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
 [ -n "$LEDGER_REPO" ] || LEDGER_REPO="$REPO_ROOT"   # 不在 git repo(doc 模式)時退回工作根
+if [ "$LEDGER_TARGET" = "$BASE@HEAD" ] && [ "$MODE_NAME" = "diff" ]; then
+  LEDGER_REPO="$REPO_ROOT"
+  echo "[codex-review] 提示: detached HEAD 的輪數只在這個工作根累計;若這是跨 worktree 的同一條複查線,每輪帶同一個 --line <id>。" >&2
+fi
 SKEY="$(state_key "$LEDGER_REPO" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
 SNAP_FILE="$CODEX_REVIEW_STATE/$SKEY.payload"
