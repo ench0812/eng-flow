@@ -333,6 +333,7 @@ hint_rc 'file: C:/x/y\n'                     "hint: 磁碟機路徑"          2
 hint_rc 'file: src/../../x\n'                "hint: 含 .."               2
 hint_rc 'file: config/.env\n'                "hint: 指向機密檔"          2
 hint_rc 'schema: certs/server.pem\n'         "hint: 指向 pem"            2
+hint_rc 'file: config/.ENV\n'                "hint: 機密檔名不分大小寫"  2
 hint_rc "$(printf 'focus: tests\\\\n%.0s' $(seq 1 61))" "hint: 超過 60 條" 2
 hint_rc "# $(printf 'x%.0s' $(seq 1 4100))\n" "hint: 超過 4000 bytes"    2
 hint_rc '\xef\xbb\xbf# 註解\r\n\r\nfile: README.md\r\nsymbol: pkg.(*T).Run\r\nfocus: concurrency\r\nskip: dist\r\n' "hint: BOM＋CRLF 合法檔照常放行" 0
@@ -1569,6 +1570,18 @@ ok "hint: symbol／focus 送進 prompt" has "symbol: Run" "$HA"
 ok "hint: 不存在的路徑不送"          hasnt "src/gone.go" "$HA"
 ok "hint: 不存在的路徑有講明"        has "略過: file: src/gone.go" "$HO"
 ok "hint: 狀態行標出條數"            has "hint=3條" "$HO"
+# 目錄提示等於引 codex 把整個目錄讀過一遍(裡面可能有 .env),而機密檔名檢查只看得到最後一段名稱。
+# skip 是「不用讀」,照常收目錄。
+mkdir -p "$HR/config"; echo 'K=v' > "$HR/config/.env"
+for k in file test schema; do
+  printf '%s: config\n' "$k" > "$STUB/hint-dir.txt"; rm -f "$STUB/args_hint.txt"
+  DO="$(hrun "$STUB/hs-dir-$k" --hint-file "$STUB/hint-dir.txt")"; rcd=$?
+  ok "hint: $k 指向目錄 → exit 2"        test "$rcd" -eq 2
+  ok "hint: $k 指向目錄 → 沒叫到 codex"  test ! -e "$STUB/args_hint.txt"
+done
+printf 'skip: config\n' > "$STUB/hint-dir.txt"
+DO="$(hrun "$STUB/hs-dir-skip" --hint-file "$STUB/hint-dir.txt")"
+ok "hint: skip 收目錄"                 has "hint=1條" "$DO"
 ok "hint: stdin payload 不含提示"    hasnt "定位資訊" "$(cat "$STUB/stdin_hint.txt")"
 ok "hint: 收斂問句指示仍在最後"      test "$(grep -n '定位資訊' "$STUB/args_hint.txt" | head -1 | cut -d: -f1)" -lt "$(grep -n '收斂問句:<' "$STUB/args_hint.txt" | tail -1 | cut -d: -f1)"
 # 去重只看 payload: 只換提示、內容沒變 → 仍 SKIP(重問用 CODEX_REVIEW_FORCE=1)

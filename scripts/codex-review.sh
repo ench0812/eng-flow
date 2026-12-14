@@ -688,8 +688,8 @@ hint_bad_path() { # $1=值 → 0=不可接受
   [ "${#1}" -le 200 ] || return 0
   return 1
 }
-hint_secret_path() { # $1=值 → 0=疑似機密檔(與 CODEX_REVIEW_SECRET_EXCLUDE 的預設同一組名稱)
-  case "${1##*/}" in
+hint_secret_path() { # $1=值 → 0=疑似機密檔(與 CODEX_REVIEW_SECRET_EXCLUDE 的預設同一組名稱,不分大小寫)
+  case "$(printf '%s' "${1##*/}" | LC_ALL=C tr 'A-Z' 'a-z')" in
     .env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*) return 0 ;;
   esac
   return 1
@@ -1030,7 +1030,7 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>] [--line <id>] [--hint-file <path>]"
       echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard] [--hint-file <path>]"
-      echo "      --hint-file: 只放位置資訊,每行「欄位: 值」,欄位 file／test／schema(repo 相對路徑)、symbol(識別字)、"
+      echo "      --hint-file: 只放位置資訊,每行「欄位: 值」,欄位 file／test／schema(repo 相對的檔案路徑,不收目錄)、symbol(識別字)、"
       echo "      focus(${HINT_FOCUS_WORDS})、skip(通常不必讀的目錄)。不放結論。"
       echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
       echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
@@ -1215,6 +1215,11 @@ if [ "${#HINT_LINES[@]}" -gt 0 ]; then
     case "$h" in
       file:\ *|test:\ *|schema:\ *|skip:\ *)
         [ -e "$REPO_ROOT/${h#*: }" ] || { echo "[codex-review] 注意: 提示的路徑不在工作根,略過: $h" >&2; continue; } ;;
+    esac
+    # 目錄只能給 skip: file／test／schema 指向目錄等於引 codex 把裡面的檔讀一遍,機密檔名檢查看不到它們。
+    case "$h" in
+      file:\ *|test:\ *|schema:\ *)
+        [ ! -d "$REPO_ROOT/${h#*: }" ] || hint_fail "的 file／test／schema 只收檔案,不收目錄: $h" ;;
     esac
     HINT_TEXT="${HINT_TEXT}  ${h}
 "
