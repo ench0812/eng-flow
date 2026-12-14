@@ -1035,6 +1035,26 @@ printf 'wt2-c\n' > "$STUB2/wt2/f.txt"
 L3="$(cd "$STUB2/wt2" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-line" CODEX_REVIEW_LOG="$STUB2/u-wt.tsv" \
       bash "$SCRIPT" --severity required --base "$MAIN_SHA" 2>&1)"
 ok "--line 負控: 不帶 --line 的另一個 base 自成一線" has "fresh round=1" "$L3"
+# 去重不可跨工作根或跨基底(Codex r1): diff 逐位元相同時,沒出現在 diff 裡的呼叫端仍可能不同
+printf 'same\n' > "$STUB2/wt1/f.txt"; printf 'same\n' > "$STUB2/wt2/f.txt"
+ok "去重: 前提——兩個 worktree 的 diff 逐位元相同" test "$(git -C "$STUB2/wt1" diff main)" = "$(git -C "$STUB2/wt2" diff main)"
+S1="$(runw "$STUB2/lg-dd" "$STUB2/wt1" --line dd)"; S2="$(runw "$STUB2/lg-dd" "$STUB2/wt2" --line dd)"
+S3="$(runw "$STUB2/lg-dd" "$STUB2/wt2" --line dd)"
+ok "去重: 第一個 worktree 完成"               has "fresh round=1" "$S1"
+ok "去重: 另一個 worktree 同 diff → 不 SKIP"  has "fresh round=2" "$S2"
+ok "去重: 對照組 同一工作根再送 → SKIP"       has "SKIP: 送出內容與上一輪" "$S3"
+GB="$STUB2/repo-base"; mkdir -p "$GB"
+( cd "$GB" && git init -q . && git config user.email t@t.t && git config user.name t \
+  && printf 'base\n' > f.txt && git add -A && git commit -qm i && git branch -M main \
+  && git commit -qm empty --allow-empty ) >/dev/null 2>&1
+printf 'changed\n' > "$GB/f.txt"
+runb() { ( cd "$GB" && PATH="$STUB2:$PATH" CODEX_REVIEW_STATE="$STUB2/lg-bs" CODEX_REVIEW_LOG="$STUB2/u-bs.tsv" \
+           bash "$SCRIPT" --severity required --line bs --base "$1" 2>&1 ); }
+ok "去重: 前提——兩個基底的 diff 逐位元相同"  test "$(git -C "$GB" diff main)" = "$(git -C "$GB" diff main~1)"
+B1="$(runb main~1)"; B2="$(runb main)"; B3="$(runb main)"
+ok "去重: 第一個基底完成"                     has "fresh round=1" "$B1"
+ok "去重: 換基底同 diff → 不 SKIP"            has "fresh round=2" "$B2"
+ok "去重: 對照組 同一基底再送 → SKIP"         has "SKIP: 送出內容與上一輪" "$B3"
 # 呼叫端合約: --line 只用於 diff 模式、要有值
 LD="$(PATH="$STUB2:$PATH" bash "$SCRIPT" --severity required --doc "$D2" --kind spec --line x 2>&1)"; rcld=$?
 ok "--line 搭 --doc → exit 2"       test "$rcld" -eq 2
@@ -1610,6 +1630,75 @@ ok "hint: 提示改變 → resume 退 fresh" has "定位提示與上一輪不同
 printf 'spec v3\n' >> "$HR/spec.md"
 HO="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/hs2" --hint-file "$STUB/hint.txt")"
 ok "hint: 對照組 提示相同 → 不因提示退 fresh" hasnt "定位提示與上一輪不同" "$HO"
+
+# --- --hint-file 的連結繞過與錯誤訊息(Codex r1) ---
+# 名稱看起來無害的連結可以指向 .env 或工作根外;-e／-d 會跟隨連結,名稱檢查只看得到字面路徑。
+mk_dirlink() { # $1=目標目錄 $2=連結路徑 → 0=建出 -L 認得的連結(Windows 沒有 symlink 權限時用 junction)
+  MSYS=winsymlinks:nativestrict ln -s "$1" "$2" 2>/dev/null
+  [ -L "$2" ] && return 0
+  command -v cygpath >/dev/null 2>&1 && cmd //c mklink //J "$(cygpath -w "$2")" "$(cygpath -w "$1")" >/dev/null 2>&1
+  [ -L "$2" ]
+}
+mk_filelink() { MSYS=winsymlinks:nativestrict ln -s "$1" "$2" 2>/dev/null; [ -L "$2" ]; }
+reject_hint() { # $1=案例名 $2=提示行 $3=不得出現在輸出裡的字串(空=不驗)
+  printf '%s\n' "$2" > "$STUB/hint-bad.txt"; rm -f "$STUB/args_hint.txt"
+  local out rc
+  out="$(hrun "$STUB/hs-bad-$pass-$fail" --hint-file "$STUB/hint-bad.txt")"; rc=$?
+  ok "hint: $1 → exit 2"        test "$rc" -eq 2
+  ok "hint: $1 → 沒叫到 codex"  test ! -e "$STUB/args_hint.txt"
+  [ -z "$3" ] || ok "hint: $1 → 輸出不含原值" hasnt "$3" "$out"
+}
+mkdir -p "$STUB/outside"; echo 'K=v' > "$STUB/outside/plain.txt"
+if mk_dirlink "$STUB/outside" "$HR/ext"; then
+  reject_hint "父目錄連到工作根外" 'file: ext/plain.txt' ''
+  reject_hint "路徑本身是目錄連結" 'test: ext' ''
+else
+  echo "SKIP: 這台建不出目錄連結,hint 父目錄越界案例未跑"
+fi
+if mk_filelink ../config/.env "$HR/src/notes.txt"; then
+  reject_hint "檔案連結指向根內機密檔" 'file: src/notes.txt' ''
+  mk_filelink "$STUB/outside/plain.txt" "$HR/src/out.go"
+  reject_hint "檔案連結指向工作根外"   'schema: src/out.go' ''
+  mk_filelink "$STUB/outside/nope"     "$HR/src/dangling.go"
+  reject_hint "懸空連結"               'file: src/dangling.go' ''
+else
+  echo "SKIP: 這台建不出檔案符號連結,hint 檔案連結案例未跑"
+fi
+# 對照: 工作根內、經一般子目錄的一般檔案照常放行
+printf 'file: src/a.go\n' > "$STUB/hint-ok.txt"
+ok "hint: 對照組 一般檔案照常放行" has "hint=1條" "$(hrun "$STUB/hs-ok-link" --hint-file "$STUB/hint-ok.txt")"
+# 錯誤訊息只報行號／欄位／原因: 呼叫端誤貼憑證時,stderr 常被收進 log(安全鐵律 2)
+mkdir -p "$HR/LEAKMARKdir"
+reject_hint "自由文字不回印"   'LEAKMARK1 自由文字'          'LEAKMARK1'
+reject_hint "帶空白路徑不回印" 'file: a LEAKMARK2'           'LEAKMARK2'
+reject_hint "機密路徑不回印"   'file: LEAKMARK3/.env'        'LEAKMARK3'
+reject_hint "symbol 不回印"    'symbol: LEAKMARK4 x'         'LEAKMARK4'
+reject_hint "focus 不回印"     'focus: LEAKMARK5'            'LEAKMARK5'
+reject_hint "未知欄位不回印"   'leakmarksix: v'              'leakmarksix'
+reject_hint "目錄路徑不回印"   'file: LEAKMARKdir'           'LEAKMARKdir'
+printf '# 註解\n\nfocus: nope\n' > "$STUB/hint-bad.txt"
+ok "hint: 錯誤訊息帶實際行號" has "第 3 行" "$(hrun "$STUB/hs-lineno" --hint-file "$STUB/hint-bad.txt")"
+
+# --- state 與快照必須同一輪(Codex r1) ---
+# 同一條線並行送審時,兩個檔各自原子替換但可交錯: state 是 A 的、快照是 B 的。模擬法: 把另一個帳本
+# 算出的 B 快照蓋到 A 上。對不上 → 當作沒有上一輪快照(不 SKIP、不 resume)。
+mk_stub 'printf "%s\n" "session id: 11111111-1111-1111-1111-111111111111" >&2; cat >/dev/null; printf "%s\n" "無重大補充" "收斂問句:無"'
+il_doc() { { seq 1 200; printf '%s\n' "$1"; } > "$HR/spec.md"; }
+il_doc v1; hrun "$STUB/il-a" >/dev/null; hrun "$STUB/il-r" >/dev/null; hrun "$STUB/il-c" >/dev/null
+il_doc v2; hrun "$STUB/il-b" >/dev/null
+cp "$STUB"/il-b/*.payload "$STUB"/il-a/
+IL="$(hrun "$STUB/il-a")"
+ok "快照錯配: 快照恰等於本輪內容也不 SKIP"  hasnt "SKIP: 送出內容與上一輪" "$IL"
+ok "快照錯配: 照常送審"                      has "完成(" "$IL"
+ok "快照錯配: 輪數照舊累計"                  has "round=2" "$IL"
+ok "快照錯配: 明講原因"                      has "快照與 state 不是同一輪" "$IL"
+cp "$STUB"/il-b/*.payload "$STUB"/il-r/
+il_doc v3
+IL="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/il-r")"
+ok "快照錯配: 不 resume"                     hasnt "resume(11111111)" "$IL"
+ok "快照錯配: 走 fresh"                      has "fresh round=2" "$IL"
+IL="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/il-c")"
+ok "快照錯配: 對照組 配對一致照常 resume"    has "resume(11111111)" "$IL"
 
 # --- prompt 政策版本(2026-08-31,codex 複查抓到) ---
 # 命題: resume 沿用舊 session 的對話歷史,而 resume 輪的 prompt 只說「規則同先前輪次」。

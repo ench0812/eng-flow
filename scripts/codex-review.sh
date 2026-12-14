@@ -160,7 +160,7 @@
 #      在 12 輪內從 4,929 長到 26,758);diff 模式排除產生物/鎖檔並回報排除了什麼。
 #   3. 輪次 ledger — 每條複查線(repo/模式/目標)記錄輪數,超過上限印【非阻斷】超限警示。
 #      上限見「收斂機制」;ledger 閒置超過 CODEX_ROUND_RESET 秒歸零,協議上的上限不因此歸零。
-#   4. 去重 — 送出內容與上一輪完全相同就 SKIP,不送。
+#   4. 去重 — 同一工作根、同一比較基底下,送出內容與上一輪完全相同就 SKIP,不送。
 #   5. session resume — TTL 內續用同一 session 只送 delta,讓歷史變成 cached input
 #      (實測未快取 input 4,929 → 863)。【預設關閉】: 快取窗口實測只有數十秒,真實 review
 #      節奏落在窗口外時 resume 反而更貴。CODEX_REVIEW_RESUME=1 開啟。去重不受此開關影響。
@@ -392,6 +392,8 @@ state_key() {
   printf '%s|%s|%s' "$1" "$2" "$3" | { sha1sum 2>/dev/null || cksum; } | awk '{print $1}'
 }
 
+stream_sha() { { sha1sum 2>/dev/null || cksum; } | awk '{print $1}'; }  # stdin → 雜湊
+
 # 刻意用 grep 讀而不 source: state 檔是本機快取,但不該存在「被當成 shell 執行」的路徑。
 state_get() {  # $1=state 檔 $2=欄位名
   [ -f "$1" ] || return 0
@@ -605,11 +607,11 @@ emit_telemetry() {  # $1=狀態(OK|OK_NOVERIFY|FAILED|RATE_LIMITED|SKIP_DEDUP|TO
 #
 # payload 快照存的是完整 diff 或完整文件全文。它是本次改動唯一新增的長期明文副本
 # (先前三個 mktemp 在 EXIT 全刪),所以: 目錄 0700、檔案 0600、並設保留期限自動清理。
-# 寫入一律 tmp + mv(同目錄內 rename 是原子的): 兩個 Claude session 同時對同一條複查線
+# 寫入一律 tmp + mv(同目錄內 rename 是原子的),任一檔都不會被讀到半份。但兩個檔是兩次寫入: 同一條線
+# 並行送審時可能交錯(state 屬 A、快照屬 B)。所以 state 記下本輪快照的雜湊(payload_sha),讀取端對不上
+# 就當作沒有上一輪快照(不去重、不 resume)。
 # 注意: chmod 在 Windows/MSYS 的 NTFS 上是 no-op(實測仍是 755/644),那裡靠的是使用者
 #       profile 目錄本身的 ACL。這幾行是給 Linux/WSL/macOS 用的,不要當成跨平台保證。
-# 呼叫時,不可能讀到「寫到一半」的 state 或快照,也不會出現 session 屬於 B、快照屬於 A
-# 的交錯狀態。
 persist_ledger() {
   local sid tmp
   mkdir -p "$CODEX_REVIEW_STATE" 2>/dev/null || true
@@ -650,6 +652,8 @@ persist_ledger() {
        echo "effort=$EFFORT"
        echo "prompt_policy=$PROMPT_POLICY_VERSION"
        echo "repo_root=$REPO_ROOT"
+       echo "base_sha=${MB:-}"
+       echo "payload_sha=$(printf '%s\n' "$PAYLOAD" | stream_sha)"
        echo "codex_home=$RUN_CODEX_HOME"
        echo "hint_sha=${HINT_SHA:-}"
        [ -n "$hint" ] && echo "resume_ttl_hint=$hint"
@@ -694,31 +698,41 @@ hint_secret_path() { # $1=值 → 0=疑似機密檔(與 CODEX_REVIEW_SECRET_EXCL
   esac
   return 1
 }
+hint_in_root() { # $1=repo 相對路徑 → 0=父目錄的實體位置仍在工作根內(解析不了就不算)
+  local root dir
+  case "$1" in */*) ;; *) return 0 ;; esac
+  root="$(cd -P -- "$REPO_ROOT" 2>/dev/null && pwd -P)" || return 1
+  dir="$(cd -P -- "$REPO_ROOT/${1%/*}" 2>/dev/null && pwd -P)" || return 1
+  case "$dir/" in "$root"/*) return 0 ;; esac
+  return 1
+}
 load_hint_file() { # $1=路徑 → 把通過格式檢查的行放進 HINT_LINES
   [ -f "$1" ] || hint_fail "找不到 '$1'。"
-  local size n=0 line key val
+  # 錯誤訊息只報行號、欄位、原因,不回印該行內容: 呼叫端可能誤貼憑證,而 stderr 常被收進 log。
+  local size n=0 ln=0 line key val at
   size="$(wc -c < "$1" | tr -d '[:space:]')"
   [ "${size:-0}" -le "$HINT_MAX_BYTES" ] || hint_fail "超過 ${HINT_MAX_BYTES} bytes(實際 $size)——提示只放位置,不放內容。"
   while IFS= read -r line || [ -n "$line" ]; do
+    ln=$((ln+1)); at="第 $ln 行"
     line="${line%$'\r'}"; line="${line#$'\xef\xbb\xbf'}"
     line="${line%"${line##*[![:space:]]}"}"
     case "$line" in ''|'#'*) continue ;; esac
-    [[ "$line" =~ ^([a-z]+):\ (.+)$ ]] || hint_fail "的行不是「欄位: 值」格式: $line"
+    [[ "$line" =~ ^([a-z]+):\ (.+)$ ]] || hint_fail "$at: 不是「欄位: 值」格式。"
     key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
     case "$key" in
       file|test|schema|skip)
-        hint_bad_path "$val" && hint_fail "的 $key 只收 repo 相對路徑(正斜線、無空白、無 ..): $val"
-        [ "$key" = "skip" ] || ! hint_secret_path "$val" || hint_fail "指向疑似機密檔,不得引 codex 去讀: $val" ;;
+        hint_bad_path "$val" && hint_fail "$at: $key 只收 repo 相對路徑(正斜線、無空白、無 ..)。"
+        [ "$key" = "skip" ] || ! hint_secret_path "$val" || hint_fail "$at: $key 指向疑似機密檔,不得引 codex 去讀。" ;;
       symbol)
         printf '%s' "$val" | LC_ALL=C grep -qE '^[][A-Za-z0-9_.:#$<>()*/,-]{1,120}$' \
-          || hint_fail "的 symbol 只收識別字(ASCII、無空白): $val" ;;
+          || hint_fail "$at: symbol 只收識別字(ASCII、無空白)。" ;;
       focus)
-        [[ "$val" =~ ^($HINT_FOCUS_WORDS)$ ]] || hint_fail "的 focus 只收 ${HINT_FOCUS_WORDS}: $val" ;;
-      *) hint_fail "不認得的欄位 '$key'(可用: file／test／schema／symbol／focus／skip)。" ;;
+        [[ "$val" =~ ^($HINT_FOCUS_WORDS)$ ]] || hint_fail "$at: focus 只收 ${HINT_FOCUS_WORDS}。" ;;
+      *) hint_fail "$at: 不認得的欄位(可用: file／test／schema／symbol／focus／skip)。" ;;
     esac
     n=$((n+1))
     [ "$n" -le "$HINT_MAX_LINES" ] || hint_fail "超過 ${HINT_MAX_LINES} 條。"
-    HINT_LINES+=("$key: $val")
+    HINT_LINES+=("$key: $val"); HINT_NOS+=("$ln")
   done < "$1"
 }
 
@@ -1007,7 +1021,7 @@ DOC=""
 KIND=""
 LINE_ID=""
 HINT_FILE=""
-HINT_LINES=()
+HINT_LINES=(); HINT_NOS=()
 HARD=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -1030,7 +1044,7 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>] [--line <id>] [--hint-file <path>]"
       echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard] [--hint-file <path>]"
-      echo "      --hint-file: 只放位置資訊,每行「欄位: 值」,欄位 file／test／schema(repo 相對的檔案路徑,不收目錄)、symbol(識別字)、"
+      echo "      --hint-file: 只放位置資訊,每行「欄位: 值」,欄位 file／test／schema(repo 相對的檔案路徑,不收目錄與符號連結)、symbol(識別字)、"
       echo "      focus(${HINT_FOCUS_WORDS})、skip(通常不必讀的目錄)。不放結論。"
       echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
       echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
@@ -1211,15 +1225,23 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 HINT_BLOCK=""; HINT_SHA=""; HINT_N=0
 if [ "${#HINT_LINES[@]}" -gt 0 ]; then
   HINT_TEXT=""
-  for h in "${HINT_LINES[@]}"; do
+  for i in "${!HINT_LINES[@]}"; do
+    h="${HINT_LINES[$i]}"; at="第 ${HINT_NOS[$i]} 行: ${h%%:*}"; rel="${h#*: }"
+    # file／test／schema 會引 codex 去讀: 機密檔名檢查只看字面名稱,而 -e／-d 跟隨連結,所以連結本身一律
+    # 拒絕(含懸空的,要排在 -e 之前),父目錄解析後也必須仍在工作根內。
+    case "$h" in
+      file:\ *|test:\ *|schema:\ *)
+        [ ! -L "$REPO_ROOT/$rel" ] || hint_fail "$at 不收符號連結。" ;;
+    esac
     case "$h" in
       file:\ *|test:\ *|schema:\ *|skip:\ *)
-        [ -e "$REPO_ROOT/${h#*: }" ] || { echo "[codex-review] 注意: 提示的路徑不在工作根,略過: $h" >&2; continue; } ;;
+        [ -e "$REPO_ROOT/$rel" ] || { echo "[codex-review] 注意: 提示的路徑不在工作根,略過: $h" >&2; continue; } ;;
     esac
     # 目錄只能給 skip: file／test／schema 指向目錄等於引 codex 把裡面的檔讀一遍,機密檔名檢查看不到它們。
     case "$h" in
       file:\ *|test:\ *|schema:\ *)
-        [ ! -d "$REPO_ROOT/${h#*: }" ] || hint_fail "的 file／test／schema 只收檔案,不收目錄: $h" ;;
+        [ -f "$REPO_ROOT/$rel" ] || hint_fail "$at 只收檔案,不收目錄。"
+        hint_in_root "$rel" || hint_fail "$at 的實體位置不在工作根內。" ;;
     esac
     HINT_TEXT="${HINT_TEXT}  ${h}
 "
@@ -1473,12 +1495,15 @@ fi
 SKEY="$(state_key "$LEDGER_REPO" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
 SNAP_FILE="$CODEX_REVIEW_STATE/$SKEY.payload"
-PREV_ROUNDS="$(state_get "$STATE_FILE" rounds)"
+# 上一輪的欄位一律讀同一份副本: 並行的另一輪中途換掉 state 時,不會拼出「A 的快照、B 的 session」。
+STATE_VIEW="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-state-$$.txt")"
+cp "$STATE_FILE" "$STATE_VIEW" 2>/dev/null || : > "$STATE_VIEW"
+PREV_ROUNDS="$(state_get "$STATE_VIEW" rounds)"
 case "$PREV_ROUNDS" in ''|*[!0-9]*) PREV_ROUNDS=0 ;; esac   # ledger 讀不到/損毀一律當 0,不阻斷
 # 閒置重置: 輪次警示要抓的是「這一輪 review 裡問了幾次」,不是「這個 repo 歷史上問過幾次」。
 # 沒有重置的話,一個 repo 用滿 3 次之後往後每一次 diff 複查都會警示,兩天內就退化成背景雜訊
 # ——那等於沒解決原本的問題。一輪 review 的時間尺度是分鐘,隔了數小時的下一次就是新的一輪。
-LEDGER_TS="$(state_get "$STATE_FILE" last_ts)"
+LEDGER_TS="$(state_get "$STATE_VIEW" last_ts)"
 case "$LEDGER_TS" in ''|*[!0-9]*) LEDGER_TS=0 ;; esac
 if [ "$LEDGER_TS" -gt 0 ] && [ "$(( $(now_ts) - LEDGER_TS ))" -gt "$CODEX_ROUND_RESET" ]; then
   PREV_ROUNDS=0
@@ -1507,14 +1532,28 @@ SESSION_MODE="fresh"; RESUME_ID=""; DELTA=""; RESUME_AGE=0
 # 產生任何區塊 → delta 為空 → 被誤判成「與上一輪完全相同」。實測: round1 改 a.txt 與
 # b.txt;round2 還原 b.txt,實際仍有 a.txt 的變更,卻回報「完全相同」並 exit 0 ——
 # 而那正是最需要複查的一輪(照 codex 建議還原後再問一次)。
-if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
-   && [ "$(state_get "$STATE_FILE" model)" = "$MODEL" ] \
-   && [ "$(state_get "$STATE_FILE" effort)" = "$EFFORT" ]; then
+# 快照也先複製再用,並核對它就是這份 state 記的那一輪(見 persist_ledger)。對不上(含舊 state 沒記雜湊、
+# 複製失敗)一律當作沒有上一輪快照: 多送一次,不會漏送。
+PREV_SNAP=""
+if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ]; then
+  PREV_SNAP="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-prev-$$.txt")"
+  PREV_SHA="$(state_get "$STATE_VIEW" payload_sha)"
+  if ! cp "$SNAP_FILE" "$PREV_SNAP" 2>/dev/null || [ -z "$PREV_SHA" ] || [ "$(stream_sha < "$PREV_SNAP")" != "$PREV_SHA" ]; then
+    echo "[codex-review] 注意: 上一輪的快照與 state 不是同一輪(並行送審?),本輪視為沒有上一輪快照,走 fresh 送全文。" >&2
+    rm -f "$PREV_SNAP"; PREV_SNAP=""
+  fi
+fi
+if [ -n "$PREV_SNAP" ] \
+   && [ "$(state_get "$STATE_VIEW" model)" = "$MODEL" ] \
+   && [ "$(state_get "$STATE_VIEW" effort)" = "$EFFORT" ]; then
   PAY_TMP="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-pay-$$.txt")"
   printf '%s\n' "$PAYLOAD" > "$PAY_TMP"
 
-  if [ "$CODEX_REVIEW_FORCE" != "1" ] && cmp -s "$SNAP_FILE" "$PAY_TMP"; then
-    rm -f "$PAY_TMP"
+  # 去重限同一工作根、同一比較基底: diff 逐位元相同時,沒出現在 diff 裡的呼叫端仍可能不同(輪數照複查線累計)。
+  if [ "$CODEX_REVIEW_FORCE" != "1" ] && cmp -s "$PREV_SNAP" "$PAY_TMP" \
+     && [ "$(state_get "$STATE_VIEW" repo_root)" = "$REPO_ROOT" ] \
+     && [ "$(state_get "$STATE_VIEW" base_sha)" = "${MB:-}" ]; then
+    rm -f "$PAY_TMP" "$PREV_SNAP" "$STATE_VIEW"
     echo "[codex-review] SKIP: 送出內容與上一輪(第 $PREV_ROUNDS 輪)完全相同,沒有新東西可複查。" >&2
     echo "  先套用修正再複查;若確定要重問同一份內容(上一輪回覆不完整、或想換角度再問),設 CODEX_REVIEW_FORCE=1 重跑。" >&2
     [ "$DOC_MODE" -eq 1 ] || echo "  註: git diff 看不到未追蹤的新檔,新增檔案請先 git add -N。" >&2
@@ -1525,32 +1564,32 @@ if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
   # delta 只有 resume 會用到,fresh 路徑(預設)不必算。
   if [ "$CODEX_REVIEW_RESUME" = "1" ]; then
     if [ "$DOC_MODE" -eq 1 ]; then
-      DELTA="$(diff -u "$SNAP_FILE" "$PAY_TMP" 2>/dev/null | tail -n +3)"
+      DELTA="$(diff -u "$PREV_SNAP" "$PAY_TMP" 2>/dev/null | tail -n +3)"
     else
-      DELTA="$(diff_delta_per_file "$SNAP_FILE" "$PAY_TMP" 2>/dev/null)"
+      DELTA="$(diff_delta_per_file "$PREV_SNAP" "$PAY_TMP" 2>/dev/null)"
       printf '%s' "$DELTA" | grep -q '^diff --git ' || DELTA=""   # 只有「未變更清單」不算 delta
     fi
-    PREV_ID="$(state_get "$STATE_FILE" session_id)"
-    PREV_TS="$(state_get "$STATE_FILE" last_ts)"
-    PREV_POLICY="$(state_get "$STATE_FILE" prompt_policy)"
+    PREV_ID="$(state_get "$STATE_VIEW" session_id)"
+    PREV_TS="$(state_get "$STATE_VIEW" last_ts)"
+    PREV_POLICY="$(state_get "$STATE_VIEW" prompt_policy)"
     case "$PREV_TS" in ''|*[!0-9]*) PREV_TS=0 ;; esac
     AGE=$(( $(now_ts) - PREV_TS ))
     # 每條複查線各自的 TTL 修正值: 上一次 resume 沒吃到歷史快取時,由 persist_ledger 寫入
     # 「當時的間隔 / 2」,下次就用更短的窗口再試。命中就清掉,回到全域 TTL。
     # 註: 下限鉗在 10s,所以只有在使用者調高 CODEX_RESUME_TTL 時這條校正才會改變行為。
-    TTL_HINT="$(state_get "$STATE_FILE" resume_ttl_hint)"
+    TTL_HINT="$(state_get "$STATE_VIEW" resume_ttl_hint)"
     case "$TTL_HINT" in ''|*[!0-9]*) TTL_HINT="$CODEX_RESUME_TTL" ;; esac
     EFF_TTL="$CODEX_RESUME_TTL"
     [ "$TTL_HINT" -lt "$EFF_TTL" ] && EFF_TTL="$TTL_HINT"
-    PREV_ROOT="$(state_get "$STATE_FILE" repo_root)"
+    PREV_ROOT="$(state_get "$STATE_VIEW" repo_root)"
     if [ -n "$PREV_ROOT" ] && [ "$PREV_ROOT" != "$REPO_ROOT" ]; then
       # 複查線跨 worktree 共用之後(見 LEDGER_REPO),上一個 session 的 --cd 與 access_note 宣告的是
       # 另一個工作根;續用它會讓 codex 在舊工作根查證,而 resume 輪的 prompt 不再重送路徑。放在第一關。
       echo "[codex-review] 注意: 這條複查線的上一輪在另一個工作根($PREV_ROOT),本輪走 fresh 送全文。" >&2
-    elif [ "$(state_get "$STATE_FILE" codex_home)" != "$RUN_CODEX_HOME" ]; then
+    elif [ "$(state_get "$STATE_VIEW" codex_home)" != "$RUN_CODEX_HOME" ]; then
       # session 存在上一輪那個 home 的 session store 裡,換了 home 就接不到
       echo "[codex-review] 注意: 這條複查線的上一輪用的是另一個 codex home,本輪走 fresh 送全文。" >&2
-    elif [ "$(state_get "$STATE_FILE" hint_sha)" != "$HINT_SHA" ]; then
+    elif [ "$(state_get "$STATE_VIEW" hint_sha)" != "$HINT_SHA" ]; then
       # 舊 session 的歷史裡是上一份提示(或沒有提示),resume 輪不重送 prompt 本體
       echo "[codex-review] 注意: 定位提示與上一輪不同,本輪走 fresh 送全文。" >&2
     elif [ -z "$DELTA" ]; then
@@ -1573,6 +1612,7 @@ if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
   fi
   rm -f "$PAY_TMP"
 fi
+rm -f "$STATE_VIEW" ${PREV_SNAP:+"$PREV_SNAP"}
 
 # resume 輪的指示: 歷史已在對話裡,這裡只描述「新增了什麼」與「要回報什麼」。
 # 收斂問句合約行在這裡同樣必須要求——它是收斂協議唯一的機制載體(fresh 輪在 REVIEW_PROMPT)。
