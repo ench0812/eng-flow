@@ -214,8 +214,9 @@
 #   "Not inside a trusted directory and --skip-git-repo-check was not specified."
 set -uo pipefail
 
-# 暫存檔一律 mktemp,建不出來就結束,不退回可預測的檔名: 共享暫存目錄裡別人可以先建好同名檔(或指向別處
-# 的連結)並保留寬權限,腳本照寫進去就是覆寫掉別的檔,或把 diff／payload／回覆交給對方。
+# 複查本身要用的暫存檔建不出來就結束,不退回可預測的檔名: 共享暫存目錄裡別人可以先建好同名檔(或指向
+# 別處的連結)並保留寬權限,腳本照寫進去就是覆寫掉別的檔,或把 diff／payload／回覆交給對方。
+# (finding 帳本的暫存檔另有處理: 建不出來只是不記帳,不影響已完成的複查。)
 tmp_fail() {
   echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
   exit 1; }
