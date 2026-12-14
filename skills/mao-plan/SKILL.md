@@ -88,7 +88,7 @@ Agent(
 
 **你（Opus）接手後做三件事，順序不可調**：
 1. **先審骨架再補程式碼**——切片邊界錯了的話，補進去的程式碼全部要重寫。用 `## Planning Process` 的判準檢查：每一片寫不寫得出「誰送什麼 → 誰收到什麼 → 哪裡看得到結果」？有沒有哪片要等另一片才驗得起來（那條界線就切錯了）？
-2. **補完每個 task 的關鍵程式碼與驗收條件**（介面、簽章、非顯而易見的邏輯與測試斷言寫成程式碼，其餘寫成精確的行為描述、驗證指令與預期結果），遵守 `## No Placeholders — Ever`。骨架裡的檔案路徑與簽章是你的起點，不是不可改的定案——發現它引用了不存在的檔或簽章就改掉並記一句。
+2. **補完每個 task 的關鍵程式碼與驗收條件**（介面、簽章、非顯而易見的邏輯與測試斷言寫成程式碼，其餘寫成精確的行為描述、驗證指令與預期結果），遵守 `## No Placeholders — Ever`。每條驗收條件標出處：`owner`（擁有者原話）、`issue`（issue 或留言的某段）、`spec`（spec 小節）、`agent`（自己推導），實作回報的 `acceptanceEvidence` 沿用同一個值。骨架裡的檔案路徑與簽章是你的起點，不是不可改的定案——發現它引用了不存在的檔或簽章就改掉並記一句。
 3. **存檔後才進 Codex Co-Design Loop**。那個 loop 是 Opus 與 codex 兩方，起草的 Fable 不在裡面；loop 結束仍有分歧時才另派 Fable 仲裁。
 
 **派工一律走 `eng-flow:tier-d`**，不要寫 `general-purpose` 加 `model` 的裸寫法：依 Claude Code 文件，subagent 跑在和主線不同的模型時，session 選的 effort 不套用，裸寫很可能落到 Fable 5.2 在 Claude Code 的預設 `medium`；tier-d 的 frontmatter 釘住檔位（數值見 Tier 表），並拿掉 Agent tool，讓它無法再派 subagent。詳見 `references/model-routing.md`。
