@@ -30,6 +30,9 @@
 #   5 = codex 裁定「停下」(它判定這個決定屬安全鐵律或不可逆操作) → 直接交使用者,【不經 Fable 仲裁】:
 #       「屬不屬於排除類」本身就是不得仲裁的問題,不能讓兩個 Claude 家族模型推翻 codex 的安全旗標。
 #
+# codex 子程序用審查專用 CODEX_HOME(CODEX_REVIEW_HOME,預設 ~/.codex-review): 目錄不存在就沿用原本的
+# home 並印一行提示,目錄存在但沒登入 → exit 3(不退回),設成空字串停用。規則同 codex-review.sh。
+#
 # 副作用: 每次結束(任何離開碼)在 $CODEX_DECIDE_LOG(預設 ~/.claude/cache/codex-decide-usage.tsv)
 # 追加一列紀錄,寫不進去也不影響離開碼與輸出。欄位見 write_decide_log,報表: codex-usage.sh。
 set -uo pipefail
@@ -172,8 +175,24 @@ if [ -z "$CODEX_BIN" ]; then
   echo "[codex-decide] SKIP: 未偵測到 codex CLI —— 沒有第二意見就沒有共識,停下(先依 decision-consensus.md 交 Fable 仲裁,仍不成立再交使用者)。" >&2
   DETAIL=no_codex; exit 3
 fi
-if ! "$CODEX_BIN" login status >/dev/null 2>&1; then
+# 審查專用 CODEX_HOME(2026-12-14 項目 444 A): 規則與理由見 codex-review.sh 同名段落。
+USER_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+REVIEW_HOME="${CODEX_REVIEW_HOME-${HOME:+$HOME/.codex-review}}"
+DEDICATED_HOME=""
+if [ -n "$REVIEW_HOME" ] && [ -d "$REVIEW_HOME" ]; then
+  DEDICATED_HOME="$REVIEW_HOME"
+  _abs="$(cd "$REVIEW_HOME" 2>/dev/null && pwd)" && [ -n "$_abs" ] && DEDICATED_HOME="$_abs"
+  if command -v cygpath >/dev/null 2>&1; then
+    _cyg="$(cygpath -m "$DEDICATED_HOME" 2>/dev/null)" && [ -n "$_cyg" ] && DEDICATED_HOME="$_cyg"
+  fi
+elif [ -n "$REVIEW_HOME" ]; then
+  echo "[codex-decide] 注意: 沒有審查專用 home($REVIEW_HOME),沿用 $USER_CODEX_HOME(固定前綴較大)。" >&2
+fi
+RUN_CODEX_HOME="${DEDICATED_HOME:-$USER_CODEX_HOME}"
+if ! ( if [ -n "$DEDICATED_HOME" ]; then export CODEX_HOME="$DEDICATED_HOME"; fi
+       exec "$CODEX_BIN" login status ) >/dev/null 2>&1; then
   echo "[codex-decide] SKIP: codex 未授權 —— 停下(先依 decision-consensus.md 交 Fable 仲裁,仍不成立再交使用者)。" >&2
+  [ -z "$DEDICATED_HOME" ] || echo "  審查專用 home 需要登入: CODEX_HOME='$DEDICATED_HOME' codex login(要停用: CODEX_REVIEW_HOME=)" >&2
   DETAIL=no_auth; exit 3
 fi
 
@@ -201,6 +220,9 @@ read -r -d '' PROMPT <<EOF
   3. 不可逆性 —— 這個決定做錯了能不能還原?若你認為它其實屬於不可逆或安全相關,
      直接講出來並選「停下」,那比選任何一個選項都重要。
 
+理由與異議用台灣正體中文寫(技術術語、識別字、路徑保留原文)。安全鐵律: 認證/授權/驗證路徑上,
+「還不知道」與「確認不需要」是兩件事,無法判斷時一律 fail-closed;secrets 與個資不得進版控或 log。
+
 回覆最後必須以【五行】作結,每行獨立一行,格式完全照抄(冒號用半形),五行缺一不可
 ——【少任何一行都會被判定為無共識而停下】,寧可寫得保守也不要省略:
 裁定:<選項代號,或 其他,或 停下>
@@ -219,7 +241,7 @@ OUT="$(mktemp)"; ERR="$(mktemp)"; JSONL="$(mktemp)"   # 由開頭的 on_exit 清
 # luna 會因此讀工作根以外的檔)。
 # --ignore-user-config ＋ 帶回使用者的 [windows] sandbox: 理由同 codex-review.sh 的 ISOLATE_ARGS
 # (桌面版往共用 ~/.codex 注入的 MCP 拉起 node_repl.exe,與 sandbox setup 互鎖,shell 全失敗)。
-CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+CODEX_CFG="$USER_CODEX_HOME/config.toml"
 # 解析規則與 codex-review.sh 相同(容得下行尾註解、略過多行字串、值只接受單純的模式字)。
 USER_WIN_SANDBOX="$(awk '
   { n=gsub(/"""|\047\047\047/,"&") }
@@ -234,7 +256,8 @@ USER_WIN_SANDBOX="$(awk '
   }' "$CODEX_CFG" 2>/dev/null)"
 # --disable plugins: 理由同 codex-review.sh(--ignore-user-config 擋不住桌面版裝在 ~/.codex/plugins/cache
 # 的遠端 app plugin 自帶 MCP,如 firecrawl 每次啟動並認證失敗;2026-10-17 實測關掉後 0 行且 shell 正常)。
-ISOLATE_ARGS=(--ignore-user-config --disable plugins)
+# --disable apps 與 skills.bundled.enabled=false: 前綴瘦身(444 A),理由見 codex-review.sh。
+ISOLATE_ARGS=(--ignore-user-config --disable plugins --disable apps -c skills.bundled.enabled=false)
 [ -n "$USER_WIN_SANDBOX" ] && ISOLATE_ARGS+=(-c "windows.sandbox=\"$USER_WIN_SANDBOX\"")
 # 只給 codex 子程序一個【不存在】的 LOCALAPPDATA: 理由同 codex-review.sh 的 NO_LOCALAPPDATA
 # (0.162.1 的 sandbox setup refresh 會走訪 %LOCALAPPDATA%\OpenAI\Codex\runtimes 整棵樹,桌面版常駐的
@@ -245,15 +268,18 @@ ISOLATE_ARGS=(--ignore-user-config --disable plugins)
 NO_LOCALAPPDATA=""
 case "${OS:-}|$(uname -s 2>/dev/null)" in
   *Windows_NT*|*MINGW*|*MSYS*|*CYGWIN*)
-    NO_LOCALAPPDATA="${CODEX_HOME:-$HOME/.codex}/eng-flow-no-localappdata"
+    NO_LOCALAPPDATA="$RUN_CODEX_HOME/eng-flow-no-localappdata"
     # cygpath 失敗或印出空字串時保留原路徑(否則 NO_LOCALAPPDATA 變空、覆寫靜默失效,理由同 codex-review.sh)
     if command -v cygpath >/dev/null 2>&1; then
       _cyg="$(cygpath -m "$NO_LOCALAPPDATA" 2>/dev/null)" && [ -n "$_cyg" ] && NO_LOCALAPPDATA="$_cyg"
     fi ;;
 esac
 codex_cmd() {
-  if [ -n "$NO_LOCALAPPDATA" ]; then LOCALAPPDATA="$NO_LOCALAPPDATA" "$CODEX_BIN" "$@"
-  else "$CODEX_BIN" "$@"; fi
+  (
+    if [ -n "$DEDICATED_HOME" ]; then export CODEX_HOME="$DEDICATED_HOME"; fi
+    if [ -n "$NO_LOCALAPPDATA" ]; then export LOCALAPPDATA="$NO_LOCALAPPDATA"; fi
+    exec "$CODEX_BIN" "$@"
+  )
 }
 run_codex() {
   # --json: stdout 變成 JSONL 事件流(落在 $JSONL),最終訊息改由 -o 寫進 $OUT。事件流才有「shell 呼叫
@@ -359,7 +385,7 @@ if [ "$LAUNCH_FAIL_N" -gt 0 ]; then
   echo "  錯誤類型(不含 cwd／命令列):" >&2
   printf '%s\n' "$LAUNCH_FAIL_TYPES" | sort | uniq -c | awk '{ $1=$1; printf "    %s\n", $0 }' >&2
   echo "  復發診斷(不花額度): codex sandbox \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -Command \"Get-Location\";" >&2
-  echo "  沙箱能跑但 exec 仍失敗時看 \$CODEX_HOME/.sandbox/setup_error.json 與當天 sandbox.<日期>.log 的 os error 32(詳見 codex-review.sh)。" >&2
+  echo "  沙箱能跑但 exec 仍失敗時看 $RUN_CODEX_HOME/.sandbox/setup_error.json 與當天 sandbox.<日期>.log 的 os error 32(詳見 codex-review.sh)。" >&2
   DETAIL=launch_fail; exit 3
 fi
 

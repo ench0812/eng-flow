@@ -41,6 +41,8 @@ need_tmp() { # $1=tmpd 的結果 $2=變數名稱
 }
 T="$(tmpd)"; need_tmp "$T" T
 # === TMP-PREAMBLE-END ===
+# 全檔預設【沒有】審查專用 home,不讓本機真的 ~/.codex-review 影響結果(理由見 codex-review-args.test.sh)。
+export CODEX_REVIEW_HOME="$T/no-review-home"
 trap 'rm -rf "$T"' EXIT
 # 腳本每次結束都追加一列紀錄(2026-11-28 起);不導走就會寫進使用者真正的 ~/.claude/cache
 export CODEX_DECIDE_LOG="$T/decide-usage-default.tsv"
@@ -88,14 +90,15 @@ done
 cat > "$T/bin/codex" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
-  login) exit 0 ;;
+  login) echo "login \${CODEX_HOME-<unset>}" >> "$T/home.log"; [ -f "\${CODEX_HOME:-}/nologin" ] && exit 1; exit 0 ;;
   --version) echo "codex-cli 0.160.1"; exit 0 ;;
 esac
 model=""; prev=""
 for a in "\$@"; do [ "\$prev" = "-m" ] && model="\$a"; prev="\$a"; done
 { printf '%s\n' "\$@"; echo "----"; } >> "$T/calls.log"
 echo "\${LOCALAPPDATA-<unset>}" >> "$T/laa.log"
-cat >/dev/null
+echo "exec \${CODEX_HOME-<unset>}" >> "$T/home.log"
+cat > "$T/stdin.log"
 # STUB_SLEEP: 模擬 codex 還在跑(測試在這段期間對腳本送 SIGTERM);先留下 started 標記讓測試知道已進到這裡
 # (記下 pid 並 exec: 測試收尾時要能砍掉它,否則它以 \$T 底下為工作目錄,Windows 上 rm -rf "\$T" 會刪不掉)
 if [ -n "\${STUB_SLEEP:-}" ]; then echo "\$\$" > "$T/stub-started"; exec sleep "\$STUB_SLEEP"; fi
@@ -144,6 +147,8 @@ efforts() { grep -o 'model_reasoning_effort=.*' "$T/calls.log" | sed 's/model_re
 memflags() { grep -cx 'features.memories=false' "$T/calls.log"; }
 isoflags() { grep -cx -- '--ignore-user-config' "$T/calls.log"; }
 disflags() { awk 'p=="--disable" && $0=="plugins"{n++} {p=$0} END{print n+0}' "$T/calls.log"; }
+appflags() { awk 'p=="--disable" && $0=="apps"{n++} {p=$0} END{print n+0}' "$T/calls.log"; }
+skillflags() { grep -cx 'skills.bundled.enabled=false' "$T/calls.log"; }
 # LOCALAPPDATA 覆寫(2026-10-14): 0.162.1 的 sandbox setup refresh 會走訪
 # %LOCALAPPDATA%\OpenAI\Codex\runtimes,桌面版常駐的 helper 鎖住其中的 dll → os error 32 → shell 全失敗。
 # Windows 上子程序必須拿到一個【不存在】的 LOCALAPPDATA,【原本有沒有設都一樣】(沒設時上游會退回
@@ -179,6 +184,8 @@ for row in "critical gpt-6.2-sol medium" "required gpt-6.2-sol medium" "optional
   ok "$1: 帶 memories off"          test "$(memflags)" -eq 1
   ok "$1: 帶 --ignore-user-config"  test "$(isoflags)" -eq 1
   ok "$1: 帶 --disable plugins"     test "$(disflags)" -eq 1
+  ok "$1: 帶 --disable apps"        test "$(appflags)" -eq 1
+  ok "$1: 帶 skills 關閉"           test "$(skillflags)" -eq 1
   ok "$1: windows.sandbox 原值帶回" test "$(grep -cx 'windows.sandbox="elevated"' "$T/calls.log")" -eq 1
   ok "$1: codex 子程序拿到不存在的 LOCALAPPDATA" laa_overridden 1
 done
@@ -194,6 +201,8 @@ for row in "critical gpt-6.2-sol gpt-6.1-sol medium" "required gpt-6.2-sol gpt-6
   ok "$1 退回: 兩次都帶 memories off"       test "$(memflags)" -eq 2
   ok "$1 退回: 兩次都帶 --ignore-user-config" test "$(isoflags)" -eq 2
   ok "$1 退回: 兩次都帶 --disable plugins"    test "$(disflags)" -eq 2
+  ok "$1 退回: 兩次都帶 --disable apps"       test "$(appflags)" -eq 2
+  ok "$1 退回: 兩次都帶 skills 關閉"          test "$(skillflags)" -eq 2
   ok "$1 退回: 兩次都覆寫 LOCALAPPDATA"       laa_overridden 2
 done
 
@@ -234,6 +243,27 @@ rm -f "$T/laa-spy.log"; run_env PATH="$T/binspy:$T/bin:$PATH"
 ok "覆寫不外溢: 探針有被跑到(否則下一條沒意義)"        test -s "$T/laa-spy.log"
 ok "覆寫不外溢: 腳本自己的 grep 全程看到原 LOCALAPPDATA" test "$(tr -d '\r' < "$T/laa-spy.log" | sort -u)" = "$FAKE_LAA"
 ok "覆寫不外溢: 同一輪 exec 子程序確實被覆寫"           laa_overridden 1
+
+# --- 審查專用 CODEX_HOME(項目 444 A) ---
+RH="$T/review-home"; RHNO="$T/review-nologin"; mkdir -p "$RH" "$RHNO"
+printf '[windows]\nsandbox = "wrong"\n' > "$RH/config.toml"   # 腳本若改從專用 home 讀 sandbox 就會帶到
+: > "$RHNO/nologin"
+RH_N="$(cd "$RH" && pwd)"; command -v cygpath >/dev/null 2>&1 && RH_N="$(cygpath -m "$RH_N")"
+homes() { tr -d '\r' < "$T/home.log" | tr '\n' ' ' | sed 's/ $//'; }
+rm -f "$T/home.log"; run_env CODEX_REVIEW_HOME="$RH" PATH="$T/bin:$PATH"; rc=$?
+ok "專用 home: rc=0"                              test "$rc" -eq 0
+ok "專用 home: login 與 exec 子程序都拿到它"      test "$(homes)" = "login $RH_N exec $RH_N"
+ok "專用 home: windows.sandbox 仍從使用者 home 讀" test "$(grep -cx 'windows.sandbox="elevated"' "$T/calls.log")" -eq 1
+ok "專用 home: LOCALAPPDATA 覆寫在它底下"         test "$(tr -d '\r' < "$T/laa.log")" = "$RH_N/eng-flow-no-localappdata"
+ok "專用 home: prompt 帶安全鐵律"                 test "$(grep -c 'fail-closed' "$T/stdin.log")" -ge 1
+rm -f "$T/home.log"; run_env PATH="$T/bin:$PATH"; rc=$?
+ok "專用 home 不存在: 沿用原本的 CODEX_HOME"      test "$(homes)" = "login $CODEX_HOME exec $CODEX_HOME"
+ok "專用 home 不存在: 印提示"                     test "$(grep -c '沒有審查專用 home' "$T/out.txt")" -eq 1
+rm -f "$T/home.log"; run_env CODEX_REVIEW_HOME= PATH="$T/bin:$PATH"
+ok "CODEX_REVIEW_HOME 空字串: 停用、不印提示"     test "$(grep -c '沒有審查專用 home' "$T/out.txt")" -eq 0
+rm -f "$T/home.log"; run_env CODEX_REVIEW_HOME="$RHNO" PATH="$T/bin:$PATH"; rc=$?
+ok "專用 home 未登入: exit 3(停下)"              test "$rc" -eq 3
+ok "專用 home 未登入: 沒呼叫 exec(不退回)"       test ! -e "$T/calls.log"
 
 # === LAUNCHFAIL-BEGIN ===
 # --- codex shell 啟動失敗 → 一律無共識 exit 3(2026-10-14) ---

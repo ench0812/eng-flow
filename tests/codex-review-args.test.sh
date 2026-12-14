@@ -41,6 +41,9 @@ need_tmp() { # $1=tmpd 的結果 $2=變數名稱
 }
 FIX="$(tmpd)"; need_tmp "$FIX" FIX
 # === TMP-PREAMBLE-END ===
+# 全檔預設【沒有】審查專用 home: 本機若真的有 ~/.codex-review(HOME 沒被換掉的案例),腳本會改用它,
+# 測試結果就跟著主機走。要測專用 home 的案例自己覆寫 CODEX_REVIEW_HOME。
+export CODEX_REVIEW_HOME="$FIX/no-review-home"
 # Gate 隔離: 不可依賴「PATH 上找不到 codex」——腳本的 fallback 清單裡有 /usr/local/bin/codex,
 # 那是 Linux/macOS 的常見安裝位置,一旦命中這些 case 會拿 fixture 真的送出諮詢(花錢、打 API,
 # 而且要等到斷言拿不到 SKIP 才會叫)。改成確定性地在 Gate 2 擋下: login status 回非零。
@@ -741,17 +744,22 @@ ok "resume 關閉時去重仍生效"         has "SKIP: 送出內容與上一輪
 # 既有的三條遙測斷言(TSV 存在/有表頭/OK 列數)在 jnum 全壞、欄位全 0 時照樣會綠。
 ARGV="$STUB2/argv.txt"
 LAA="$STUB2/laa.txt"   # stub 在 exec 當下看到的 LOCALAPPDATA(沒設則 <unset>),一次呼叫一行
+HOMELOG="$STUB2/home.txt"   # stub 在 login／exec 當下看到的 CODEX_HOME
 mk_stub_json() { # $1=thread_id $2=input $3=cached $4=output $5=reasoning
   # 忠實模擬真 codex 的 --json 行為: stdout 只有 JSONL,review 本體寫進 -o 指定的檔。
   # (先前版本把 review 印在 stdout,會被腳本正確判成「-o 落空」而 FAILED —— 那個判定是對的。)
   cat > "$STUB2/codex" <<STUBEOF
 #!/usr/bin/env bash
 case "\$1" in
-  login) exit 0 ;;
+  login)
+    echo "login \${CODEX_HOME-<unset>}" >> "$HOMELOG"
+    [ -f "\${CODEX_HOME:-}/nologin" ] && exit 1
+    exit 0 ;;
   exec)
     printf '%s
 ' "\$@" >> "$ARGV"
     echo "\${LOCALAPPDATA-<unset>}" >> "$LAA"
+    echo "exec \${CODEX_HOME-<unset>}" >> "$HOMELOG"
     o=""; prev=""
     for a in "\$@"; do [ "\$prev" = "-o" ] && o="\$a"; prev="\$a"; done
     [ -n "\$o" ] && printf '%s
@@ -878,6 +886,58 @@ ok "cygpath 印空字串: 覆寫仍生效(保留原路徑)" laa_overridden 1
 mk_doc7 v4f; : > "$LAA"
 run7 LOCALAPPDATA="$FAKE_LAA" PATH="$STUB2/bincyg-fail:$STUB2:$PATH" IGNORE=1 >/dev/null
 ok "cygpath 失敗(exit 1): 覆寫仍生效(保留原路徑)" laa_overridden 1
+
+# --- 審查專用 CODEX_HOME(項目 444 A) ---
+# 使用者 home 帶 [windows] sandbox=elevated;專用 home 故意放一個 wrong,腳本若改從專用 home 讀就會帶到。
+UH="$STUB2/user-home"; RH="$STUB2/review-home"; RHNO="$STUB2/review-nologin"
+mkdir -p "$UH" "$RH" "$RHNO"
+printf '[windows]\nsandbox = "elevated"\n' > "$UH/config.toml"
+printf '[windows]\nsandbox = "wrong"\n' > "$RH/config.toml"
+: > "$RHNO/nologin"
+norm() { local p; p="$(cd "$1" && pwd)"; command -v cygpath >/dev/null 2>&1 && p="$(cygpath -m "$p")"; printf '%s' "$p"; }
+RH_N="$(norm "$RH")"
+homes() { tr -d '\r' < "$HOMELOG" | tr '\n' ' ' | sed 's/ $//'; }
+disabled_of() { awk -v n="$1" 'p=="--disable" && $0==n{c++} {p=$0} END{print c+0}' "$ARGV"; }
+
+mk_doc7 h1; : > "$ARGV"; : > "$HOMELOG"; : > "$LAA"
+O_H="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME="$RH" CODEX_REVIEW_STATE="$STUB2/lgh" LOCALAPPDATA="$FAKE_LAA")"
+ok "專用 home: login 與 exec 子程序都拿到它"     test "$(homes)" = "login $RH_N exec $RH_N"
+ok "專用 home: windows.sandbox 仍從使用者 home 讀" has '^windows.sandbox="elevated"$' "$(cat "$ARGV")"
+ok "專用 home: LOCALAPPDATA 覆寫在它底下"        test "$(tr -d '\r' < "$LAA")" = "$RH_N/eng-flow-no-localappdata"
+ok "專用 home: 帶 --disable apps"                test "$(disabled_of apps)" -eq 1
+ok "專用 home: --disable plugins 仍在"           test "$(disabled_of plugins)" -eq 1
+ok "專用 home: 帶 skills.bundled.enabled=false"  has '^skills.bundled.enabled=false$' "$(cat "$ARGV")"
+ok "專用 home: prompt 帶語言與安全鐵律"          has '作答語言與安全鐵律' "$(cat "$ARGV")"
+ok "專用 home: ledger 記下它"                    has "codex_home=$RH_N" "$(cat "$STUB2"/lgh/*.state)"
+ok "專用 home: 不印沿用提示"                     hasnt "沒有審查專用 home" "$O_H"
+
+mk_doc7 h2; : > "$HOMELOG"
+O_A="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME="$STUB2/no-such-home" CODEX_REVIEW_STATE="$STUB2/lgh2")"
+ok "專用 home 不存在: 沿用原本的 CODEX_HOME"     test "$(homes)" = "login $UH exec $UH"
+ok "專用 home 不存在: 印提示"                    has "沒有審查專用 home" "$O_A"
+mk_doc7 h3; : > "$HOMELOG"
+O_Z="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME= CODEX_REVIEW_STATE="$STUB2/lgh3")"
+ok "CODEX_REVIEW_HOME 空字串: 停用、不印提示"    test "$(homes)" = "login $UH exec $UH"
+ok "CODEX_REVIEW_HOME 空字串: 不印提示"          hasnt "沒有審查專用 home" "$O_Z"
+
+mk_doc7 h4; : > "$HOMELOG"; : > "$ARGV"
+O_N="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME="$RHNO" CODEX_REVIEW_STATE="$STUB2/lgh4")"; RC_N=$?
+ok "專用 home 未登入: SKIP、exit 0"              test "$RC_N" -eq 0
+ok "專用 home 未登入: 印 SKIP 與登入指令"        has "SKIP: codex 已安裝但未授權" "$O_N"
+ok "專用 home 未登入: 完全沒呼叫 exec(不退回)"   test ! -s "$ARGV"
+
+# 換 home 後不可 resume(session 存在另一個 home 的 session store);同一個 home 照常 resume
+mk_doc7 h5a; : > "$ARGV"
+run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME= CODEX_REVIEW_STATE="$STUB2/lgh5" CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 >/dev/null
+mk_doc7 h5b; : > "$ARGV"
+O_X="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME="$RH" CODEX_REVIEW_STATE="$STUB2/lgh5" CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999)"
+ok "換 home: 明講並走 fresh"                     has "另一個 codex home" "$O_X"
+ok "換 home: 不帶 resume 子指令"                 hasnt "^resume$" "$(cat "$ARGV")"
+mk_doc7 h5c; : > "$ARGV"
+O_Y="$(run7 CODEX_HOME="$UH" CODEX_REVIEW_HOME="$RH" CODEX_REVIEW_STATE="$STUB2/lgh5" CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999)"
+ok "同一個 home: 照常 resume"                    has "resume(11111111)" "$O_Y"
+ok "同一個 home: resume 也帶 --disable apps"     test "$(disabled_of apps)" -eq 1
+ok "同一個 home: resume 也帶 skills 關閉"        has '^skills.bundled.enabled=false$' "$(cat "$ARGV")"
 
 # resume 不跨工作根(項目 444 G): key 改用 common dir 之後,同一條線的上一個 session 可能綁在另一個
 # worktree 的 --cd 上;續用它等於讓 codex 在舊工作根查證。放在 resume 判斷的第一關,

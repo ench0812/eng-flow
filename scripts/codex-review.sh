@@ -9,6 +9,8 @@
 #        design spec 或 mao-plan 的 implementation plan 跑一次共同設計諮詢;多輪收斂
 #        狀態由呼叫端維護在文件尾端「## Cross-Check Log」小節。
 #   兩者皆唯讀,腳本不改 repo 內任何檔(狀態與遙測只寫 $CODEX_REVIEW_STATE / $CODEX_REVIEW_LOG)。
+#   codex 子程序用審查專用 CODEX_HOME(CODEX_REVIEW_HOME,預設 ~/.codex-review;不存在就沿用原本的
+#   home,設成空字串停用;一次性設定: CODEX_HOME=~/.codex-review codex login)。細節見下方「審查專用」段。
 #
 # 收斂機制:
 #   每次諮詢的 prompt 都要求 codex 在回覆末尾附單獨一行「收斂問句:<最關鍵的一個未決問題>」
@@ -468,6 +470,8 @@ diff_delta_per_file() {  # $1=上一輪 diff 快照 $2=本輪 diff
 # 逐請求重送,同一份 diff 兩次分別 439k 與 229k,差在請求次數。codex 沒有可用的硬性 turn 上限
 # (token_budget／rollout_budget 仍是 under development),只能在 prompt 層要求;量測與重放見
 # references/model-routing.md 的「Codex payload cost & telemetry」。
+# 同版另含 444 A: 審查專用 home 沒有使用者的 AGENTS.md,所以把其中對審查有用的兩件事(作答語言、
+# 安全鐵律)寫進 access_note。
 PROMPT_POLICY_VERSION=6
 
 access_note() {  # $1=工作根絕對路徑
@@ -490,6 +494,10 @@ access_note() {  # $1=工作根絕對路徑
 那幾乎都是【路徑寫法】的問題,不是沙箱禁止你讀取。換成上面的絕對路徑寫法重試一次。
 在真的用絕對路徑試過之前,【不得】判定自己沒有檔案存取權,更【不得】據此改用純推論作答
 ——那會產出一份看起來完整、實際上沒有任何查證的複查,比明講讀不到更糟。
+
+【作答語言與安全鐵律】用台灣正體中文作答(技術術語、識別字、路徑保留原文)。認證/授權/驗證路徑上,
+「還不知道」與「確認不需要」是兩件事: 無法判斷時一律 fail-closed,放行未知狀態的寫法要指出;
+secrets 與個資不得進版控或 log。
 
 【你的角色是第二意見,不是分析者】——查證的目的是確認手上這份待審內容,不是理解整個系統。
 所以查證應該是【少數幾次目標明確的讀取】,不是遍歷或探索。
@@ -624,6 +632,7 @@ persist_ledger() {
        echo "effort=$EFFORT"
        echo "prompt_policy=$PROMPT_POLICY_VERSION"
        echo "repo_root=$REPO_ROOT"
+       echo "codex_home=$RUN_CODEX_HOME"
        echo "hint_sha=${HINT_SHA:-}"
        [ -n "$hint" ] && echo "resume_ttl_hint=$hint"
        true
@@ -844,12 +853,36 @@ if [ -z "$CODEX_BIN" ]; then
   exit 0
 fi
 
+# --- 審查專用 CODEX_HOME(2026-12-14 項目 444 A) ---
+# 每個請求都重送的固定前綴約一半來自使用者的 home(全域 AGENTS.md、plugins、skills),審查用不到。
+# 專用 home 只放登入憑證: 由使用者自己跑一次 CODEX_HOME=~/.codex-review codex login(【不要】複製
+# auth.json,refresh token 會輪替)。實測固定前綴約 26.5k → 13.5k token。
+# 目錄不存在 → 沿用原本的 home(其他機器／CI 不因此失去複查)並印一行提示;目錄存在但沒登入 → SKIP,
+# 【不】退回原本的 home(退回等於靜默拿掉隔離)。CODEX_REVIEW_HOME 可改路徑,設成空字串停用。
+# CODEX_HOME 只掛在 codex 子程序上;[windows] sandbox 仍從原本的 home 讀(專用 home 沒有 config.toml)。
+USER_CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
+REVIEW_HOME="${CODEX_REVIEW_HOME-${HOME:+$HOME/.codex-review}}"
+DEDICATED_HOME=""; HOME_HINT=""
+if [ -n "$REVIEW_HOME" ] && [ -d "$REVIEW_HOME" ]; then
+  DEDICATED_HOME="$REVIEW_HOME"
+  # 轉成絕對路徑(本腳本之後會 cd 到工作根);轉換失敗保留原值,理由同 NO_LOCALAPPDATA 的 cygpath
+  _abs="$(cd "$REVIEW_HOME" 2>/dev/null && pwd)" && [ -n "$_abs" ] && DEDICATED_HOME="$_abs"
+  if command -v cygpath >/dev/null 2>&1; then
+    _cyg="$(cygpath -m "$DEDICATED_HOME" 2>/dev/null)" && [ -n "$_cyg" ] && DEDICATED_HOME="$_cyg"
+  fi
+  HOME_HINT="CODEX_HOME='$DEDICATED_HOME' "
+elif [ -n "$REVIEW_HOME" ]; then
+  echo "[codex-review] 注意: 沒有審查專用 home($REVIEW_HOME),沿用 $USER_CODEX_HOME(固定前綴較大)。" >&2
+fi
+RUN_CODEX_HOME="${DEDICATED_HOME:-$USER_CODEX_HOME}"
+
 # --- Gate 2: 授權偵測 ---
 # 只信任 codex 指令回報,不看 ~/.codex/auth.json —— 該目錄可能被其他工具佔用,
 # 檔案存在不代表 OpenAI Codex 已登入。保守策略: 狀態指令成功才算已授權。
-if ! "$CODEX_BIN" login status >/dev/null 2>&1; then
+if ! ( if [ -n "$DEDICATED_HOME" ]; then export CODEX_HOME="$DEDICATED_HOME"; fi
+       exec "$CODEX_BIN" login status ) >/dev/null 2>&1; then
   echo "[codex-review] SKIP: codex 已安裝但未授權(codex login status 失敗)。"
-  echo "  登入: codex login   (CI 環境: 設 OPENAI_API_KEY 後 codex login --with-api-key)"
+  echo "  登入: ${HOME_HINT}codex login   (CI 環境: 設 OPENAI_API_KEY 後 codex login --with-api-key)"
   exit 0
 fi
 
@@ -1206,6 +1239,9 @@ if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
       # 複查線跨 worktree 共用之後(見 LEDGER_REPO),上一個 session 的 --cd 與 access_note 宣告的是
       # 另一個工作根;續用它會讓 codex 在舊工作根查證,而 resume 輪的 prompt 不再重送路徑。放在第一關。
       echo "[codex-review] 注意: 這條複查線的上一輪在另一個工作根($PREV_ROOT),本輪走 fresh 送全文。" >&2
+    elif [ "$(state_get "$STATE_FILE" codex_home)" != "$RUN_CODEX_HOME" ]; then
+      # session 存在上一輪那個 home 的 session store 裡,換了 home 就接不到
+      echo "[codex-review] 注意: 這條複查線的上一輪用的是另一個 codex home,本輪走 fresh 送全文。" >&2
     elif [ "$(state_get "$STATE_FILE" hint_sha)" != "$HINT_SHA" ]; then
       # 舊 session 的歷史裡是上一份提示(或沒有提示),resume 輪不重送 prompt 本體
       echo "[codex-review] 注意: 定位提示與上一輪不同,本輪走 fresh 送全文。" >&2
@@ -1348,7 +1384,7 @@ NO_MEMORIES_FLAG="features.memories=false"
 # 而無人值守的複查本來就不需要使用者的任何 MCP/plugin/notify,所以整份不讀。
 # 唯一需要沿用的是 [windows] sandbox(沙箱修復依賴它):從使用者 config 讀出原值帶回,
 # 不寫死——使用者日後改它時這裡跟著走;讀不到就不帶,交給 codex 預設。
-CODEX_CFG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+CODEX_CFG="$USER_CODEX_HOME/config.toml"
 # 解析要容得下 TOML 的行尾註解(`[windows] # x`、`sandbox = "elevated" # x`,2026-10-13 codex
 # 複查抓到第一版會把後者讀成 elevated#x);值只接受單純的模式字,因為要拼進 -c 覆寫。
 # 多行字串("""／''')裡的行可能長得像段落或鍵(例如 developer_instructions 裡的範例),整段略過。
@@ -1367,9 +1403,11 @@ USER_WIN_SANDBOX="$(awk '
 # 擋不住 ~/.codex/plugins/cache/ 下桌面版安裝的遠端 app plugin 自帶的 MCP(實例 firecrawl:每次
 # codex exec 都啟動並認證失敗,stderr 出現 rmcp::transport::worker ... mcp.firecrawl.dev)。
 # 對照實驗(照本腳本隔離參數、read-only sandbox、讀探針檔)重複兩次: 基準組 firecrawl/rmcp 各 1 行,
-# --disable plugins 組 0 行且 shell 正常。--disable remote_plugin、--disable apps 實測無效,勿用。
+# --disable plugins 組 0 行且 shell 正常。--disable remote_plugin、--disable apps 對這個 MCP 實測無效。
 # exec 與 exec resume 都接受 --disable。
-ISOLATE_ARGS=(--ignore-user-config --disable plugins)
+# --disable apps 與 skills.bundled.enabled=false(2026-12-14 項目 444 A)是另一個目的: 拿掉審查用不到的
+# app connector 與內建 skill 的前綴,不是用來擋上面的 MCP(--disable plugins 仍不可少)。
+ISOLATE_ARGS=(--ignore-user-config --disable plugins --disable apps -c skills.bundled.enabled=false)
 [ -n "$USER_WIN_SANDBOX" ] && ISOLATE_ARGS+=(-c "windows.sandbox=\"$USER_WIN_SANDBOX\"")
 
 # 只給 codex 子程序一個【不存在】的 LOCALAPPDATA(2026-10-14,--ignore-user-config 管不到這條):
@@ -1393,7 +1431,7 @@ NO_LOCALAPPDATA=""
 case "${OS:-}|$(uname -s 2>/dev/null)" in
   *Windows_NT*|*MINGW*|*MSYS*|*CYGWIN*)
     # 路徑刻意【不建立】(NotFound 才會略過那一步),名稱帶 no-localappdata 以便在 log 裡辨認。
-    NO_LOCALAPPDATA="${CODEX_HOME:-$HOME/.codex}/eng-flow-no-localappdata"
+    NO_LOCALAPPDATA="$RUN_CODEX_HOME/eng-flow-no-localappdata"
     # 原生 Windows 程式要 Windows 形式的路徑;Git Bash 才有 cygpath,沒有就原樣用。
     # cygpath 失敗或印出空字串時【保留原路徑】: 直接把 $(cygpath …) 的結果賦值會讓 NO_LOCALAPPDATA
     # 變空,codex_cmd 於是走不覆寫的分支——覆寫靜默失效,症狀就是 shell 全失敗卻照印 完成(…)。
@@ -1402,8 +1440,11 @@ case "${OS:-}|$(uname -s 2>/dev/null)" in
     fi ;;
 esac
 codex_cmd() {
-  if [ -n "$NO_LOCALAPPDATA" ]; then LOCALAPPDATA="$NO_LOCALAPPDATA" "$CODEX_BIN" "$@"
-  else "$CODEX_BIN" "$@"; fi
+  (
+    if [ -n "$DEDICATED_HOME" ]; then export CODEX_HOME="$DEDICATED_HOME"; fi
+    if [ -n "$NO_LOCALAPPDATA" ]; then export LOCALAPPDATA="$NO_LOCALAPPDATA"; fi
+    exec "$CODEX_BIN" "$@"
+  )
 }
 
 run_codex() {
@@ -1445,7 +1486,7 @@ if [ "$RC" -ne 0 ] && [ "$USED_LEGACY" -eq 0 ] && [ -n "$LEGACY_MODEL" ] && [ "$
     echo "[codex-review] 注意: 伺服器不接受 $MODEL,但完整內容 ${FULL_CHARS} 字元超過安全上限,無法改用舊模型 fresh 重送。" >&2
   else
     echo "[codex-review] 注意: 伺服器不接受 $MODEL(帳號尚未開通、client 版本不足或模型容量已滿),本輪改用舊模型 $LEGACY_MODEL/$LEGACY_EFFORT 重跑一次。" >&2
-    echo "  判別: printf 'reply OK' | codex exec -m $MODEL --sandbox read-only --skip-git-repo-check -" >&2
+    echo "  判別: printf 'reply OK' | ${HOME_HINT}codex exec -m $MODEL --sandbox read-only --skip-git-repo-check -" >&2
     MODEL="$LEGACY_MODEL"; EFFORT="$LEGACY_EFFORT"; USED_LEGACY=1; LEGACY_REASON="runtime"
     SESSION_MODE="fresh"; SEND_PAYLOAD="$PAYLOAD"; PAYLOAD_CHARS="$FULL_CHARS"
     : > "$LAST_FILE"; : > "$JSON_FILE"; : > "$ERR_FILE"; : > "$RC_FILE"
@@ -1525,7 +1566,7 @@ if [ -z "$OUT_TRIMMED" ] || [ "$RC" -ne 0 ]; then
     else
       echo "  已知原因: server 不接受模型 '$MODEL',且該檔位沒有可退回的舊模型。" >&2
     fi
-    echo "  判別(成本可忽略): printf 'reply OK' | codex exec -m $MODEL --sandbox read-only --skip-git-repo-check -" >&2
+    echo "  判別(成本可忽略): printf 'reply OK' | ${HOME_HINT}codex exec -m $MODEL --sandbox read-only --skip-git-repo-check -" >&2
   fi
   echo "  codex stderr(末 20 行):" >&2
   tail -n 20 "$ERR_FILE" >&2
@@ -1630,7 +1671,7 @@ if [ -n "$TOOL_FAIL_LINES" ] || [ "$LAUNCH_FAIL_N" -gt 0 ]; then
   fi
   echo "  處置: 標【推論】的項目照常看待;標【已讀】的項目要自己回頭核對,它可能根本沒讀成。" >&2
   echo "  復發診斷(不花額度): codex sandbox \"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -Command \"Get-Location\"" >&2
-  echo "  沙箱能跑但 exec 仍失敗時: 看 \$CODEX_HOME/.sandbox/setup_error.json 與當天 sandbox.<日期>.log 的 os error 32——" >&2
+  echo "  沙箱能跑但 exec 仍失敗時: 看 $RUN_CODEX_HOME/.sandbox/setup_error.json 與當天 sandbox.<日期>.log 的 os error 32——" >&2
   echo "    那是某個程序正握著 setup 要改 ACL 的檔(2026-10-13 實例: 桌面版注入的 MCP 拉起的 node_repl.exe;" >&2
   echo "    2026-10-14 實例: 桌面版常駐的 codex-computer-use-swift.exe 鎖住 runtimes 樹內的 VCRUNTIME140_1.dll," >&2
   echo "    本腳本已對 codex 子程序覆寫 LOCALAPPDATA 避開——若仍出現,先確認 codex_cmd 還有被呼叫)。" >&2
