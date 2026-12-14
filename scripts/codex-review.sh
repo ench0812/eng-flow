@@ -624,6 +624,7 @@ persist_ledger() {
        echo "effort=$EFFORT"
        echo "prompt_policy=$PROMPT_POLICY_VERSION"
        echo "repo_root=$REPO_ROOT"
+       echo "hint_sha=${HINT_SHA:-}"
        [ -n "$hint" ] && echo "resume_ttl_hint=$hint"
        true
      } > "$tmp" 2>/dev/null; then
@@ -642,31 +643,89 @@ persist_ledger() {
   fi
 }
 
+# --- --hint-file: 呼叫端給的【定位資訊】(2026-12-14 項目 444 C) ---
+# 目的是少花一批讀取在猜路徑與寬搜尋上(重跑量測: 猜錯路徑一次 10.4k 字元、寬搜尋一次 35k 字元)。
+# 風險是錨定: 跨家族複查的價值在於獨立,第一輪的結論一旦進了 prompt,codex 只會在 Claude 看過的地方
+# 打轉。所以格式本身就寫不進結論: 每行「欄位: 值」,路徑欄位不得含空白、symbol 只收 ASCII 識別字、
+# focus 只收固定詞彙。違反格式是呼叫端錯誤 → exit 2(不靜默丟掉半份提示)。
+# 路徑指向疑似機密檔一律拒絕: 提示會引 codex 去讀它,內容就送出去了(diff 的同類檔案本來就排除)。
+HINT_MAX_BYTES=4000
+HINT_MAX_LINES=60
+HINT_FOCUS_WORDS='correctness|security|data-integrity|concurrency|compatibility|api-contract|performance|tests'
+hint_fail() { echo "[codex-review] 錯誤: --hint-file $*" >&2; exit 2; }
+hint_bad_path() { # $1=值 → 0=不可接受
+  case "$1" in
+    *[[:space:]]*|*\\*|/*|'~'*|[A-Za-z]:*) return 0 ;;
+    ..|../*|*/..|*/../*) return 0 ;;
+  esac
+  [ "${#1}" -le 200 ] || return 0
+  return 1
+}
+hint_secret_path() { # $1=值 → 0=疑似機密檔(與 CODEX_REVIEW_SECRET_EXCLUDE 的預設同一組名稱)
+  case "${1##*/}" in
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*) return 0 ;;
+  esac
+  return 1
+}
+load_hint_file() { # $1=路徑 → 把通過格式檢查的行放進 HINT_LINES
+  [ -f "$1" ] || hint_fail "找不到 '$1'。"
+  local size n=0 line key val
+  size="$(wc -c < "$1" | tr -d '[:space:]')"
+  [ "${size:-0}" -le "$HINT_MAX_BYTES" ] || hint_fail "超過 ${HINT_MAX_BYTES} bytes(實際 $size)——提示只放位置,不放內容。"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"; line="${line#$'\xef\xbb\xbf'}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    [[ "$line" =~ ^([a-z]+):\ (.+)$ ]] || hint_fail "的行不是「欄位: 值」格式: $line"
+    key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+    case "$key" in
+      file|test|schema|skip)
+        hint_bad_path "$val" && hint_fail "的 $key 只收 repo 相對路徑(正斜線、無空白、無 ..): $val"
+        [ "$key" = "skip" ] || ! hint_secret_path "$val" || hint_fail "指向疑似機密檔,不得引 codex 去讀: $val" ;;
+      symbol)
+        printf '%s' "$val" | LC_ALL=C grep -qE '^[][A-Za-z0-9_.:#$<>()*/,-]{1,120}$' \
+          || hint_fail "的 symbol 只收識別字(ASCII、無空白): $val" ;;
+      focus)
+        [[ "$val" =~ ^($HINT_FOCUS_WORDS)$ ]] || hint_fail "的 focus 只收 ${HINT_FOCUS_WORDS}: $val" ;;
+      *) hint_fail "不認得的欄位 '$key'(可用: file／test／schema／symbol／focus／skip)。" ;;
+    esac
+    n=$((n+1))
+    [ "$n" -le "$HINT_MAX_LINES" ] || hint_fail "超過 ${HINT_MAX_LINES} 條。"
+    HINT_LINES+=("$key: $val")
+  done < "$1"
+}
+
 SEVERITY=""
 BASE=""
 DOC=""
 KIND=""
 LINE_ID=""
+HINT_FILE=""
+HINT_LINES=()
 HARD=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --hard) HARD=1; shift ;;
-    --severity|--base|--doc|--kind|--line)
+    --severity|--base|--doc|--kind|--line|--hint-file)
       # 缺值時 shift 2 不會位移(bash shift n > $# 失敗但不動參數),會變無限迴圈 → 先驗
       [ $# -ge 2 ] || { echo "[codex-review] 錯誤: $1 需要值。" >&2; exit 2; }
       # --line 的空字串會讓 key 退回預設辨識而呼叫端以為已宣告;--severity "" 是既有的「未指定」寫法,不在此列
       [ "$1" != "--line" ] || [ -n "$2" ] || { echo "[codex-review] 錯誤: --line 需要非空的值。" >&2; exit 2; }
+      [ "$1" != "--hint-file" ] || [ -n "$2" ] || { echo "[codex-review] 錯誤: --hint-file 需要非空的值。" >&2; exit 2; }
       case "$1" in
-        --severity) SEVERITY="$2" ;;
-        --base)     BASE="$2" ;;
-        --doc)      DOC="$2" ;;
-        --kind)     KIND="$2" ;;
-        --line)     LINE_ID="$2" ;;
+        --severity)  SEVERITY="$2" ;;
+        --base)      BASE="$2" ;;
+        --doc)       DOC="$2" ;;
+        --kind)      KIND="$2" ;;
+        --line)      LINE_ID="$2" ;;
+        --hint-file) HINT_FILE="$2" ;;
       esac
       shift 2 ;;
     -h|--help)
-      echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>] [--line <id>]"
-      echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard]"
+      echo "用法: bash codex-review.sh --severity <critical|required|optional|nit|fyi> [--base <branch>] [--line <id>] [--hint-file <path>]"
+      echo "      bash codex-review.sh --severity <...> --doc <path> --kind <spec|plan> [--hard] [--hint-file <path>]"
+      echo "      --hint-file: 只放位置資訊,每行「欄位: 值」,欄位 file／test／schema(repo 相對路徑)、symbol(識別字)、"
+      echo "      focus(${HINT_FOCUS_WORDS})、skip(通常不必讀的目錄)。不放結論。"
       echo "      doc 模式預設 gpt-6.2-sol/medium;--hard 改用 gpt-6-astra,只在真正困難時帶(判準見 references/model-routing.md)。"
       echo "      同一條複查線預設上限: diff 2 輪、doc 3 輪。"
       echo "      --line <id>(只用於 diff): 宣告這次屬於哪一條複查線。每輪開新 worktree 或每輪換 --base 時帶同一個 id,"
@@ -699,6 +758,8 @@ if [ "$HARD" -eq 1 ] && [ "$DOC_MODE" -ne 1 ]; then
   echo "[codex-review] 錯誤: --hard 只用於 --doc(--kind spec|plan);diff 模式固定用 sol。" >&2
   exit 2
 fi
+# 提示檔在這裡讀: 同樣屬呼叫端合約(離線可測),而且要在下方 cd 進工作根之前讀,相對路徑才照呼叫端的 cwd 解析
+[ -z "$HINT_FILE" ] || load_hint_file "$HINT_FILE"
 
 # --- doc 模式超限警示: Cross-Check Log 已記滿上限輪數,本次就是超限的那一次(不阻斷;離線可測) ---
 # 迴圈狀態本來就由呼叫端記在文件的「## Cross-Check Log」小節,腳本只讀不寫。這條看的是文件紀錄,
@@ -816,6 +877,31 @@ fi
 # 對 prompt 組裝而言太晚)。中間沒有任何改變 cwd 的動作,值與原位置相同。
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 
+# 提示裡的路徑要真的在工作根裡;不存在的丟掉並講明(常見於把已刪除的檔列進來),不因此擋下整次複查。
+HINT_BLOCK=""; HINT_SHA=""; HINT_N=0
+if [ "${#HINT_LINES[@]}" -gt 0 ]; then
+  HINT_TEXT=""
+  for h in "${HINT_LINES[@]}"; do
+    case "$h" in
+      file:\ *|test:\ *|schema:\ *|skip:\ *)
+        [ -e "$REPO_ROOT/${h#*: }" ] || { echo "[codex-review] 注意: 提示的路徑不在工作根,略過: $h" >&2; continue; } ;;
+    esac
+    HINT_TEXT="${HINT_TEXT}  ${h}
+"
+    HINT_N=$((HINT_N+1))
+  done
+  if [ "$HINT_N" -gt 0 ]; then
+    HINT_BLOCK="
+【定位資訊(呼叫端提供)】
+以下只說明相關的東西在哪裡,讓你第一批就讀對地方。它不是任何一輪的結論,不限縮你的審查範圍,也可能
+不完整或過時: 照樣依待審內容獨立判斷,清單以外需要讀的照讀。skip 是通常不必讀的目錄,追查需要時仍可讀;
+focus 是額外留意的面向,其餘面向照審。
+${HINT_TEXT}
+"
+    HINT_SHA="$(printf '%s' "$HINT_TEXT" | { sha1sum 2>/dev/null || cksum; } | awk '{print $1}')"
+  fi
+fi
+
 if [ "$DOC_MODE" -eq 1 ]; then
   # ---------- doc 模式: spec/plan 共議(co-design)諮詢 ----------
   if [ "$KIND" = "spec" ]; then
@@ -878,7 +964,7 @@ EOF
   # 文件路徑經變數插值放在引導行,不進 heredoc —— prompt 本體保持零展開
   REVIEW_PROMPT="待審文件路徑: ${DOC}(類型: ${KIND})。stdin 為其完整內容。
 $(access_note "$REPO_ROOT")
-${PROMPT_BODY}"
+${HINT_BLOCK}${PROMPT_BODY}"
   # 只附最後一輪 Cross-Check Log(見 trim_crosscheck_log 的說明):
   # 舊行為是整份重送,實測讓 payload 在 12 輪內從 4,929 長到 26,758 字元。
   PAYLOAD="$(trim_crosscheck_log "$DOC")"
@@ -1009,11 +1095,12 @@ diff 只是變更片段,不是全部事實: 改動點周圍的程式碼、呼叫
 你是唯讀第二意見,禁止修改任何檔案。
 EOF
   REVIEW_PROMPT="$(access_note "$REPO_ROOT")
-${PROMPT_BODY}"
+${HINT_BLOCK}${PROMPT_BODY}"
   PAYLOAD="$DIFF"
   SRC_INFO="base=$BASE (merge-base=${MB:0:12})"
   [ -z "$LINE_ID" ] || SRC_INFO="$SRC_INFO line=$LINE_ID"
 fi
+[ "$HINT_N" -eq 0 ] || SRC_INFO="$SRC_INFO hint=${HINT_N}條"
 
 # --- 輪次 ledger 與 resume 決策(2026-08-24 新增) ---
 # 為什麼腳本不再完全無狀態: codex 的 prompt_cache_key = session_id,每次 `codex exec` 都開
@@ -1119,6 +1206,9 @@ if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ] \
       # 複查線跨 worktree 共用之後(見 LEDGER_REPO),上一個 session 的 --cd 與 access_note 宣告的是
       # 另一個工作根;續用它會讓 codex 在舊工作根查證,而 resume 輪的 prompt 不再重送路徑。放在第一關。
       echo "[codex-review] 注意: 這條複查線的上一輪在另一個工作根($PREV_ROOT),本輪走 fresh 送全文。" >&2
+    elif [ "$(state_get "$STATE_FILE" hint_sha)" != "$HINT_SHA" ]; then
+      # 舊 session 的歷史裡是上一份提示(或沒有提示),resume 輪不重送 prompt 本體
+      echo "[codex-review] 注意: 定位提示與上一輪不同,本輪走 fresh 送全文。" >&2
     elif [ -z "$DELTA" ]; then
       # 內容有變(否則上面已 SKIP),但算不出可送的 delta —— 例如變更只是「某檔案被還原」。
       # 送半份比送全文危險,退 fresh。

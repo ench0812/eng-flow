@@ -291,6 +291,10 @@ Four mechanisms now bound that, all in `scripts/codex-review.sh`:
 | Dedup | refuses to send content identical to the previous round | `SKIP: 送出內容與上一輪...完全相同` |
 | Session resume | **off by default**; when enabled, inside `CODEX_RESUME_TTL` (default **30s**, tightened from the 1500s originally planned — see the measurements below) resumes the same session and sends only the delta | header `resume(<id>) delta A/B 字元` |
 
+**Review line and ledger key (444).** A review line is repo / mode / target, where the repo part is the git **common dir**, so worktrees of one repo share a line. The default diff target is `base@branch`; `--line <id>` (diff only) replaces it for callers that open a new worktree or change `--base` every round. The usage TSV has two extra columns, `shell_cmds` and `shell_output_chars` (19 columns; older 17-column rows are still read).
+
+**Fewer requests per review (444, policy v6).** On small diffs most input is the fixed prefix (~26.5k tokens) resent with every model request, so the same diff cost 439k and 229k on two runs. Codex has no usable hard turn limit, so `access_note` caps reading at **3 batches** (commands issued together form one batch; a retry counts), after which it answers and labels what is left `【推論】`. **`--hint-file`** (both modes) passes location-only lines (`file`/`test`/`schema`/`symbol`/`focus`/`skip`) so the first batch lands on the right files; the format rejects free text so a first-round conclusion cannot anchor the second opinion, rejects secret-shaped paths, drops paths missing from the work root, does not take part in dedup, and forces a fresh session when it changes under resume.
+
 **Why resume is off by default.** Codex sets `prompt_cache_key = session_id` and 0.148.0 exposes no override, so a fresh `codex exec` can never reuse the previous round's payload at the cached rate — resume is the only cache lever that exists. It also turns out to be unusable at the cadence reviews actually run at. Measured on `gpt-5.6-luna`:
 
 | gap since previous round | session | input | cached | uncached | hit |

@@ -287,6 +287,26 @@ check_e2e "帶收斂問句 → 完成且無注意" 0 "完成(" "未附行首"
 mk_stub 'echo "無重大補充"; exit 0'
 check_e2e "缺收斂問句行 → 注意但完成" 0 "未附行首" "FAILED:"
 
+# --- --hint-file: 只放位置資訊(2026-12-14 項目 444 C) ---
+# 格式是「防錨定」的機械把關: 結論句子塞不進任何欄位。以下每一條拒絕都在呼叫 codex 之前(exit 2)。
+H="$FIX/h.txt"
+hint_rc() { printf '%b' "$1" > "$H"; check "$2" "$3" --severity required --hint-file "$H"; }
+check "--hint-file 缺值"      2 --severity required --hint-file
+check "--hint-file 檔不存在"  2 --severity required --hint-file "$FIX/no-such-hint"
+hint_rc 'note: x\n'                          "hint: 未知欄位"            2
+hint_rc '這裡的鎖順序有問題\n'               "hint: 自由文字"            2
+hint_rc 'symbol: parse is broken\n'          "hint: symbol 帶句子"       2
+hint_rc 'focus: the lock is wrong\n'         "hint: focus 不在詞彙內"    2
+hint_rc 'file: a.go 這裡有 bug\n'            "hint: 路徑帶空白"          2
+hint_rc 'file: /etc/passwd\n'                "hint: 絕對路徑"            2
+hint_rc 'file: C:/x/y\n'                     "hint: 磁碟機路徑"          2
+hint_rc 'file: src/../../x\n'                "hint: 含 .."               2
+hint_rc 'file: config/.env\n'                "hint: 指向機密檔"          2
+hint_rc 'schema: certs/server.pem\n'         "hint: 指向 pem"            2
+hint_rc "$(printf 'focus: tests\\\\n%.0s' $(seq 1 61))" "hint: 超過 60 條" 2
+hint_rc "# $(printf 'x%.0s' $(seq 1 4100))\n" "hint: 超過 4000 bytes"    2
+hint_rc '\xef\xbb\xbf# 註解\r\n\r\nfile: README.md\r\nsymbol: pkg.(*T).Run\r\nfocus: concurrency\r\nskip: dist\r\n' "hint: BOM＋CRLF 合法檔照常放行" 0
+
 # --- 零查證偵測(2026-09-07) ---
 # 命題: 「一個【已讀】都沒有、卻有【推論】」= codex 一個檔案都沒讀成,這一份不得當成已查證。
 # 實測背景: gpt-5.6-terra 撞到相對路徑失敗後自行放棄、全篇改推論作答,而 stderr 沒有任何
@@ -1140,6 +1160,36 @@ ok "(d4) 全失敗後故障排除 → 同內容正常完成(未被 SKIP)"  lf_cl
 ok "(d4) 正常完成之後才開始去重 → 第三次 SKIP"          lf_skipped "$O3"
 rm -rf "$LF"
 # === LAUNCHFAIL-END ===
+
+# --- --hint-file 送進 prompt 的內容(444 C) ---
+# 在自己的 repo 裡跑: 路徑存在與否以工作根為準。
+HR="$STUB/hintrepo"; mkdir -p "$HR/src"; echo x > "$HR/src/a.go"; ( cd "$HR" && git init -q . )
+printf 'spec\n' > "$HR/spec.md"
+mk_stub 'printf "%s\n" "$@" > "'"$STUB"'/args_hint.txt"; cat > "'"$STUB"'/stdin_hint.txt"; printf "%s\n" "無重大補充" "收斂問句:無"'
+hrun() { ( cd "$HR" && PATH="$STUB:$PATH" CODEX_REVIEW_STATE="$1" CODEX_REVIEW_LOG="$STUB/uh.tsv" \
+             bash "$SCRIPT" --doc "$HR/spec.md" --kind spec --severity required "${@:2}" 2>&1 ); }
+printf 'file: src/a.go\nfile: src/gone.go\nsymbol: Run\nfocus: security\n' > "$STUB/hint.txt"
+HO="$(hrun "$STUB/hs1" --hint-file "$STUB/hint.txt")"; HA="$(cat "$STUB/args_hint.txt")"
+ok "hint: 有定位資訊區塊與免責"      has "不限縮你的審查範圍" "$HA"
+ok "hint: 存在的路徑送進 prompt"     has "file: src/a.go" "$HA"
+ok "hint: symbol／focus 送進 prompt" has "symbol: Run" "$HA"
+ok "hint: 不存在的路徑不送"          hasnt "src/gone.go" "$HA"
+ok "hint: 不存在的路徑有講明"        has "略過: file: src/gone.go" "$HO"
+ok "hint: 狀態行標出條數"            has "hint=3條" "$HO"
+ok "hint: stdin payload 不含提示"    hasnt "定位資訊" "$(cat "$STUB/stdin_hint.txt")"
+ok "hint: 收斂問句指示仍在最後"      test "$(grep -n '定位資訊' "$STUB/args_hint.txt" | head -1 | cut -d: -f1)" -lt "$(grep -n '收斂問句:<' "$STUB/args_hint.txt" | tail -1 | cut -d: -f1)"
+# 去重只看 payload: 只換提示、內容沒變 → 仍 SKIP(重問用 CODEX_REVIEW_FORCE=1)
+printf 'focus: tests\n' > "$STUB/hint2.txt"
+ok "hint: 只換提示仍去重 SKIP"       has "SKIP: 送出內容與上一輪" "$(hrun "$STUB/hs1" --hint-file "$STUB/hint2.txt")"
+HO="$(hrun "$STUB/hs2")"
+ok "hint: 對照組 沒帶旗標就沒有區塊" hasnt "定位資訊" "$(cat "$STUB/args_hint.txt")"
+# resume 輪不重送 prompt 本體: 提示新增/改變時必須退 fresh
+printf 'spec v2\n' >> "$HR/spec.md"
+HO="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/hs2" --hint-file "$STUB/hint.txt")"
+ok "hint: 提示改變 → resume 退 fresh" has "定位提示與上一輪不同" "$HO"
+printf 'spec v3\n' >> "$HR/spec.md"
+HO="$(CODEX_REVIEW_RESUME=1 CODEX_RESUME_TTL=9999 hrun "$STUB/hs2" --hint-file "$STUB/hint.txt")"
+ok "hint: 對照組 提示相同 → 不因提示退 fresh" hasnt "定位提示與上一輪不同" "$HO"
 
 # --- prompt 政策版本(2026-08-31,codex 複查抓到) ---
 # 命題: resume 沿用舊 session 的對話歷史,而 resume 輪的 prompt 只說「規則同先前輪次」。
