@@ -214,6 +214,12 @@
 #   "Not inside a trusted directory and --skip-git-repo-check was not specified."
 set -uo pipefail
 
+# 暫存檔一律 mktemp,建不出來就結束,不退回可預測的檔名: 共享暫存目錄裡別人可以先建好同名檔(或指向別處
+# 的連結)並保留寬權限,腳本照寫進去就是覆寫掉別的檔,或把 diff／payload／回覆交給對方。
+tmp_fail() {
+  echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
+  exit 1; }
+
 # --- 嚴重度 → 模型/effort 映射(集中一處,要調策略只改這裡) ---
 # doc 模式(spec 與 plan): 不分嚴重度一律同一組(2026-12-04 擁有者裁定,見檔頭)。
 DOC_MODEL="gpt-6.2-sol";           DOC_EFFORT="medium"
@@ -1375,10 +1381,7 @@ else
     # stderr 另存,不可 2>&1: git 的警告(例如 CRLF 轉換)會變成 payload 的一部分送給 codex
     # (2026-10-08 實際送出過)。只在失敗時讀它取錯誤訊息;成功時同樣的警告上面 DIFF_ALL
     # 已直接印到 stderr,不再重複。
-    DIFF_ERR="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-diff-err-$$.txt")"
-    { : > "$DIFF_ERR"; } 2>/dev/null || {
-      echo "[codex-review] FAILED: 無法建立暫存檔 $DIFF_ERR(檢查 TMPDIR 是否可寫)——複查沒有發生。" >&2
-      exit 1; }
+    DIFF_ERR="$(mktemp 2>/dev/null)" && [ -n "$DIFF_ERR" ] || tmp_fail
     if ! DIFF="$(git diff "$MB" -- ':/' "${ALL_SPECS[@]}" 2>"$DIFF_ERR")"; then
       # 不接 rc 的話,pathspec 壞掉會讓 DIFF 為空 → 落到「全部變更都落在排除清單內」+ exit 0,
       # 把 git 錯誤當成良性 SKIP。那是 fail-open: 呼叫端會以為不用複查。
@@ -1497,11 +1500,7 @@ SKEY="$(state_key "$LEDGER_REPO" "$MODE_NAME" "$LEDGER_TARGET")"
 STATE_FILE="$CODEX_REVIEW_STATE/$SKEY.state"
 SNAP_FILE="$CODEX_REVIEW_STATE/$SKEY.payload"
 # 上一輪的欄位一律讀同一份副本: 並行的另一輪中途換掉 state 時,不會拼出「A 的快照、B 的 session」。
-# 兩個副本的暫存檔建不出來就直接失敗,不退回可預測的檔名: 共享暫存目錄裡別人可以先建好同名檔並保留
-# 寬權限,cp 進去等於把完整的上一輪 payload 交出去。
-STATE_VIEW="$(mktemp 2>/dev/null)" && [ -n "$STATE_VIEW" ] || {
-  echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
-  exit 1; }
+STATE_VIEW="$(mktemp 2>/dev/null)" && [ -n "$STATE_VIEW" ] || tmp_fail
 cp "$STATE_FILE" "$STATE_VIEW" 2>/dev/null || : > "$STATE_VIEW"
 PREV_ROUNDS="$(state_get "$STATE_VIEW" rounds)"
 case "$PREV_ROUNDS" in ''|*[!0-9]*) PREV_ROUNDS=0 ;; esac   # ledger 讀不到/損毀一律當 0,不阻斷
@@ -1541,10 +1540,7 @@ SESSION_MODE="fresh"; RESUME_ID=""; DELTA=""; RESUME_AGE=0
 # 複製失敗)一律當作沒有上一輪快照: 多送一次,不會漏送。
 PREV_SNAP=""
 if [ "$PREV_ROUNDS" -gt 0 ] && [ -s "$SNAP_FILE" ]; then
-  PREV_SNAP="$(mktemp 2>/dev/null)" && [ -n "$PREV_SNAP" ] || {
-    rm -f "$STATE_VIEW"
-    echo "[codex-review] FAILED: 無法建立暫存檔(檢查 TMPDIR 是否可寫)——複查沒有發生,呼叫端不得視為已複查。" >&2
-    exit 1; }
+  PREV_SNAP="$(mktemp 2>/dev/null)" && [ -n "$PREV_SNAP" ] || { rm -f "$STATE_VIEW"; tmp_fail; }
   PREV_SHA="$(state_get "$STATE_VIEW" payload_sha)"
   if ! cp "$SNAP_FILE" "$PREV_SNAP" 2>/dev/null || [ -z "$PREV_SHA" ] || [ "$(stream_sha < "$PREV_SNAP")" != "$PREV_SHA" ]; then
     echo "[codex-review] 注意: 上一輪的快照與 state 不是同一輪(並行送審?),本輪視為沒有上一輪快照,走 fresh 送全文。" >&2
@@ -1554,7 +1550,7 @@ fi
 if [ -n "$PREV_SNAP" ] \
    && [ "$(state_get "$STATE_VIEW" model)" = "$MODEL" ] \
    && [ "$(state_get "$STATE_VIEW" effort)" = "$EFFORT" ]; then
-  PAY_TMP="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-pay-$$.txt")"
+  PAY_TMP="$(mktemp 2>/dev/null)" && [ -n "$PAY_TMP" ] || { rm -f "$STATE_VIEW" "$PREV_SNAP"; tmp_fail; }
   printf '%s\n' "$PAYLOAD" > "$PAY_TMP"
 
   # 去重限同一工作根、同一比較基底: diff 逐位元相同時,沒出現在 diff 裡的呼叫端仍可能不同(輪數照複查線累計)。
@@ -1677,13 +1673,13 @@ fi
 echo "[codex-review] $SRC_INFO | 來源嚴重度=$SEV_SHOWN → $MODEL / $EFFORT | $SEND_INFO" >&2
 # 輸出邊串流給使用者、邊留存一份,供事後判斷是否被用量上限擋下。
 # stderr 另存不與 review 內容混流,才能只對 stderr 套用較寬鬆的 429 判定。
-ERR_FILE="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-err-$$.txt")"
-RC_FILE="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-rc-$$.txt")"
-JSON_FILE="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-json-$$.txt")"
-LAST_FILE="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/codex-last-$$.txt")"
-: > "$LAST_FILE"
-
+# trap 先掛: 任何一個建不出來,前面已建的也要清掉。先清空,免得刪到環境裡同名變數指的檔。
+ERR_FILE=""; RC_FILE=""; JSON_FILE=""; LAST_FILE=""
 trap 'rm -f "$ERR_FILE" "$RC_FILE" "$JSON_FILE" "$LAST_FILE"' EXIT
+ERR_FILE="$(mktemp 2>/dev/null)" && [ -n "$ERR_FILE" ] || tmp_fail
+RC_FILE="$(mktemp 2>/dev/null)" && [ -n "$RC_FILE" ] || tmp_fail
+JSON_FILE="$(mktemp 2>/dev/null)" && [ -n "$JSON_FILE" ] || tmp_fail
+LAST_FILE="$(mktemp 2>/dev/null)" && [ -n "$LAST_FILE" ] || tmp_fail
 
 # --- 把 codex 的工作根釘在 repo 根(2026-08-31 加入;2026-09-07 訂正下方的因果) ---
 # 【2026-09-07 訂正】本段原本寫「codex exec 的 cwd 是呼叫端的 cwd,所以 --cd 之後相對路徑就

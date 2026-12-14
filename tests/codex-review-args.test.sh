@@ -44,6 +44,9 @@ FIX="$(tmpd)"; need_tmp "$FIX" FIX
 # 全檔預設【沒有】審查專用 home: 本機若真的有 ~/.codex-review(HOME 沒被換掉的案例),腳本會改用它,
 # 測試結果就跟著主機走。要測專用 home 的案例自己覆寫 CODEX_REVIEW_HOME。
 export CODEX_REVIEW_HOME="$FIX/no-review-home"
+# 使用者的 codex home 也要導開: 腳本把 codex 子程序的 LOCALAPPDATA 指到 $CODEX_HOME 底下「不存在」的
+# 路徑。讀到真實的 ~/.codex 時,Windows 元件一旦建出那個目錄,覆寫類斷言就跟著主機狀態全敗。
+export CODEX_HOME="$FIX/no-codex-home"
 # finding 帳本隔離(2026-12-10): 腳本每次走到「完成(」就寫 ~/.claude/cache/codex-review-findings.jsonl,
 # 而多數 case 沒設 HOME——不導開的話,本檔每跑一次就往使用者真正的帳本灌一堆 stub 回覆。
 # 在任何呼叫腳本之前 export,所有 case(含子 shell 與 env 前綴的呼叫)都吃得到;要驗帳本的 case 另行覆寫。
@@ -1727,6 +1730,53 @@ done
 MKO="$(mkrun 0 "$STUB/mk-ledger-0")"
 ok "mktemp 對照組: 照常完成"                     has "完成(" "$MKO"
 ok "mktemp 對照組: cp 間諜看得到快照複製"        has '[.]payload' "$(cat "$MK/cp.log" 2>/dev/null)"
+
+# --- 其餘暫存檔同樣不退回可預測路徑(DIFF_ERR、PAY_TMP、codex 的四個輸出檔) ---
+# 舊退路的檔名是 codex-<段>-<腳本 PID>.txt。`exec` 保留 PID,所以腳本起跑前就能用同一個 PID 預埋哨兵檔
+# (扮演「別人先建好同名檔」);舊退路會把它截斷、覆寫或刪掉。
+PLANT='for n in diff-err pay err rc json last; do echo sentinel > "$TMPDIR/codex-$n-$$.txt"; done; exec bash "$@"'
+mkplant() { # $1=第幾次 mktemp 失敗(0=不失敗) $2=ledger 目錄 $3..=腳本參數
+  rm -f "$MK/count" "$MK/cp.log" "$STUB/mk_called"; rm -rf "$MK/tmp"; mkdir -p "$MK/tmp"
+  ( cd "$MKCWD" && PATH="$MK:$STUB:$PATH" TMPDIR="$MK/tmp" MK_COUNT="$MK/count" MK_FAIL_AT="$1" CP_LOG="$MK/cp.log" \
+      CODEX_REVIEW_STATE="$2" CODEX_REVIEW_LOG="$STUB/uh.tsv" bash -c "$PLANT" _ "$SCRIPT" "${@:3}" 2>&1 )
+}
+planted_only() { # TMPDIR 裡只剩 6 個哨兵且內容原封不動(沒被寫、沒被刪,也沒有殘留的暫存檔)
+  local f n=0
+  for f in "$MK/tmp"/*; do
+    case "${f##*/}" in codex-*.txt) ;; *) return 1 ;; esac
+    [ "$(cat "$f")" = sentinel ] || return 1
+    n=$((n + 1))
+  done
+  [ "$n" -eq 6 ]
+}
+mkfail_case() { # $1=標籤 $2=第幾次失敗;$MKO/$mkrc 由呼叫端先取好
+  ok "$1: exit 1"                       test "$mkrc" -eq 1
+  ok "$1: 明講沒有複查"                 has "FAILED: 無法建立暫存檔" "$MKO"
+  ok "$1: 沒叫到 codex"                 test ! -e "$STUB/mk_called"
+  ok "$1: 失敗點就是指定的那一次"       test "$(cat "$MK/count" 2>/dev/null)" = "$2"
+  ok "$1: 不碰可預測路徑、不留暫存檔"   planted_only
+}
+# diff 模式的第 1 次 mktemp 是 DIFF_ERR(git diff 的 stderr 暫存)
+HRM="$STUB/mkrepo"; mkdir -p "$HRM"
+( cd "$HRM" && git init -q . && echo a > f.txt && git add f.txt \
+  && git -c user.name=t -c user.email=t@example.invalid commit -qm base && echo b > f.txt )
+MKCWD="$HRM"
+MKO="$(mkplant 1 "$STUB/mk-diff" --severity required --base HEAD)"; mkrc=$?
+mkfail_case "mktemp 失敗(diff 錯誤暫存)" 1
+MKO="$(mkplant 0 "$STUB/mk-diff0" --severity required --base HEAD)"
+ok "mktemp 哨兵對照組(diff): 照常完成"     has "完成(" "$MKO"
+ok "mktemp 哨兵對照組(diff): 哨兵原封不動" planted_only
+# doc 模式有上一輪時: 第 3 次=本輪 payload、第 4～7 次=codex 的 stderr／rc／JSON／回覆
+il_doc m3; for at in 0 3 4 5 6 7; do hrun "$STUB/mk-out-$at" >/dev/null; done
+il_doc m4
+MKCWD="$HR"   # 要與 hrun 同一個工作根,否則是另一條複查線、走不到 payload 暫存那一步
+for at in 3 4 5 6 7; do
+  MKO="$(mkplant "$at" "$STUB/mk-out-$at" --doc "$HR/spec.md" --kind spec --severity required)"; mkrc=$?
+  mkfail_case "mktemp 第 $at 次失敗(payload／輸出暫存)" "$at"
+done
+MKO="$(mkplant 0 "$STUB/mk-out-0" --doc "$HR/spec.md" --kind spec --severity required)"
+ok "mktemp 哨兵對照組(doc): 照常完成"      has "完成(" "$MKO"
+ok "mktemp 哨兵對照組(doc): 哨兵原封不動"  planted_only
 
 # --- prompt 政策版本(2026-08-31,codex 複查抓到) ---
 # 命題: resume 沿用舊 session 的對話歷史,而 resume 輪的 prompt 只說「規則同先前輪次」。
